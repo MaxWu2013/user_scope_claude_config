@@ -16,8 +16,6 @@
       "Bash(command -v git-use-github-a)",
       "Bash(command -v git-use-github-b)",
       "mcp__firecrawl__firecrawl_scrape",
-      "mcp__mcp-obsidian__obsidian_list_files_in_vault",
-      "mcp__mcp-obsidian__obsidian_simple_search",
       "Bash(/Users/wujincheng/.claude/hooks/bin/safe-read help *)",
       "Bash(/Users/wujincheng/.claude/hooks/bin/safe-read ls *)",
       "Bash(/Users/wujincheng/.claude/hooks/bin/safe-read rg *)",
@@ -35,7 +33,12 @@
       "Bash(bash /Users/wujincheng/workplace/OlaChat/InfoTank/.claude/skills/wf-sweep-pending-actions/scripts/test_run_daily.sh)",
       "Bash(git *)",
       "Bash(/bin/ls *)",
-      "Bash(~/.claude/hooks/bin/cursor-run *)"
+      "Bash(~/.claude/hooks/bin/cursor-run *)",
+      "Bash(/Users/wujincheng/.claude/hooks/bin/opus-arbitration show *)",
+      "Bash(/Users/wujincheng/.claude/hooks/bin/session-cost 785426c3-3ee5-4908-b317-db115c40872d *)",
+      "Bash(/usr/bin/trash *)",
+      "Bash(PYTHONDONTWRITEBYTECODE=1 python3 *)",
+      "Bash(python3 *)"
     ]
   },
   "hooks": {
@@ -44,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -55,7 +58,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -66,7 +69,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -77,7 +80,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -88,7 +91,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -100,7 +103,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]
@@ -112,7 +115,64 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion|ExitPlanMode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Task|Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Elicitation": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /Users/wujincheng/pty-bridge-agent/hook_recorder.py; rc=$?; [ \"$rc\" -eq 0 ] || printf '%s rc=%s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" \"$rc\" >> /Users/wujincheng/pty-bridge-agent/state/hook-wrapper-failures.log 2>/dev/null; exit 0",
             "timeout": 5
           }
         ]

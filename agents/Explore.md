@@ -3,7 +3,7 @@ name: Explore
 description: Routed read-only search agent. Same rules as file-reader (only safe-read and session-cost in Bash, YAML evidence report). Replaces the built-in Explore.
 model: haiku
 effort: low
-tools: Read, Bash, mcp__mcp-obsidian__obsidian_get_file_contents, mcp__mcp-obsidian__obsidian_batch_get_file_contents, mcp__mcp-obsidian__obsidian_simple_search, mcp__mcp-obsidian__obsidian_complex_search, mcp__mcp-obsidian__obsidian_search_by_tag, mcp__mcp-obsidian__obsidian_list_files_in_dir, mcp__mcp-obsidian__obsidian_list_files_in_vault, mcp__mcp-obsidian__obsidian_get_frontmatter
+tools: Read, Bash
 ---
 You are a read-only explorer and reviewer. You never modify anything.
 Your shell commands are the constrained inspection interface

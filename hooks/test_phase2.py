@@ -94,10 +94,6 @@ def bash_payload(command):
     return {"tool_name": "Bash", "tool_input": {"command": command}}
 
 
-def obsidian_payload(filepath, tool="mcp__mcp-obsidian__obsidian_put_content"):
-    return {"tool_name": tool, "tool_input": {"filepath": filepath}}
-
-
 class Suite:
     def __init__(self, project, log_path):
         self.project = project
@@ -319,18 +315,18 @@ def case_9(suite):
 
 
 def case_10(suite):
+    vault = HOME / "workplace" / "project" / "Obsidian_doc"
     specs = [
-        ("x/data.json", "deny", "code"),
-        ("x/note.md", "allow-silent", "document"),
-        ("x/board.canvas", "allow-silent", "vault_structured"),
-        ("img.png", "ask", "vault_asset"),
+        (vault / "x" / "data.json", "deny", "code"),
+        (vault / "x" / "note.md", "allow-silent", "document"),
+        (vault / "x" / "board.canvas", "allow-silent", "vault_structured"),
+        (vault / "img.png", "ask", "vault_asset"),
     ]
-    tool = "mcp__mcp-obsidian__obsidian_put_content"
-    for filepath, expected, cls in specs:
+    for path, expected, cls in specs:
         suite.expect_decision(
-            "10", f"obsidian_put_content {filepath} -> {expected} ({cls})",
-            obsidian_payload(filepath), expected,
-            cls=cls, tool=tool, tool_input={"filepath": filepath},
+            "10", f"Write {path.relative_to(vault)} -> {expected} ({cls})",
+            write_payload(str(path)), expected,
+            cls=cls, tool="Write", tool_input={"file_path": str(path)},
         )
 
 

@@ -39,7 +39,6 @@ ORCH_BASH_WRITE_DENY = (
 )
 CURSOR_AGENT_DENY = "Start cursor-agent only through ~/.claude/hooks/bin/cursor-run <spec>."
 WRITER_READ_DENY = "file-writer may only Read documents."
-DELETE_ASK = "Unclassified Obsidian operation 'delete_file'. Approve manually."
 
 
 def read_deny(subject):
@@ -92,13 +91,6 @@ def read_input(path):
 
 def write_input(path):
     return {"file_path": path}
-
-
-def obsidian(op, filepath="note.md", **extra):
-    tool = f"mcp__mcp-obsidian__obsidian_{op}"
-    body = {"filepath": filepath}
-    body.update(extra)
-    return tool, body
 
 
 class Suite:
@@ -242,7 +234,6 @@ def main():
         case_13(suite)
         case_14(suite, extra_dirs)
         case_15(suite)
-        case_16(suite)
         case_17(suite)
         case_18(suite)
         case_19(suite, extra_dirs)
@@ -255,6 +246,7 @@ def main():
         case_26(suite)
         case_27(suite)
         case_28(suite)
+        case_29(suite, extra_dirs)
         default_records = log_records(log_path)
         allow_logs = [rec for rec in default_records if rec.get("decision") == "allow-log"]
         suite.check(
@@ -341,14 +333,6 @@ def case_4(suite):
     )
     for tool, tool_input, label in cases:
         suite.expect("4", f"reader {label} -> deny", reader(tool, tool_input), "deny", READER_WRITE_DENY)
-    tool, tool_input = obsidian("put_content", "note.md")
-    suite.expect(
-        "4",
-        "reader obsidian put_content note.md -> deny",
-        reader(tool, tool_input),
-        "deny",
-        READER_WRITE_DENY,
-    )
 
 
 def case_5(suite):
@@ -356,9 +340,6 @@ def case_5(suite):
     suite.expect("5", "reader Read src/a.py -> silent", reader("Read", read_input(str(p / "src" / "a.py"))), "silent")
     suite.expect("5", "reader Grep -> silent", reader("Grep", {"pattern": "x", "path": str(p)}), "silent")
     suite.expect("5", "reader Glob -> silent", reader("Glob", {"pattern": "**/*", "path": str(p)}), "silent")
-    tool, tool_input = obsidian("simple_search", "")
-    tool_input = {"query": "x"}
-    suite.expect("5", "reader obsidian simple_search -> silent", reader(tool, tool_input), "silent")
 
 
 def case_6(suite):
@@ -390,14 +371,6 @@ def case_6(suite):
         orchestrator("Glob", {"pattern": "**/*", "path": str(p)}),
         "deny",
         read_deny("Glob on the main thread"),
-    )
-    tool, _ = obsidian("simple_search")
-    suite.expect(
-        "6",
-        "orchestrator obsidian simple_search -> deny",
-        orchestrator(tool, {"query": "x"}),
-        "deny",
-        read_deny("reading the vault from the main thread"),
     )
 
 
@@ -437,12 +410,15 @@ def case_8(suite):
         "deny",
         ORCH_DOC_DENY,
     )
-    for filepath, label in (("note.md", "note.md"), ("board.canvas", "board.canvas")):
-        tool, tool_input = obsidian("put_content", filepath)
+    vault = HOME / "workplace" / "project" / "Obsidian_doc"
+    for path, label in (
+        (vault / "note.md", "vault note.md"),
+        (vault / "board.canvas", "vault board.canvas"),
+    ):
         suite.expect(
             "8",
-            f"orchestrator obsidian put_content {label} -> deny",
-            orchestrator(tool, tool_input),
+            f"orchestrator Write {label} -> deny",
+            orchestrator("Write", write_input(str(path))),
             "deny",
             ORCH_DOC_DENY,
         )
@@ -472,10 +448,19 @@ def case_10(suite):
         orchestrator("Edit", write_input(str(p / "src" / "a.ts"))),
         "silent",
     )
-    tool, tool_input = obsidian("put_content", "data.json")
-    suite.expect("10", "orchestrator obsidian put_content data.json -> silent", orchestrator(tool, tool_input), "silent")
-    tool, tool_input = obsidian("put_content", "img.png")
-    suite.expect("10", "orchestrator obsidian put_content img.png -> silent", orchestrator(tool, tool_input), "silent")
+    vault = HOME / "workplace" / "project" / "Obsidian_doc"
+    suite.expect(
+        "10",
+        "orchestrator Write vault data.json -> silent",
+        orchestrator("Write", write_input(str(vault / "data.json"))),
+        "silent",
+    )
+    suite.expect(
+        "10",
+        "orchestrator Write vault img.png -> silent",
+        orchestrator("Write", write_input(str(vault / "img.png"))),
+        "silent",
+    )
     suite.expect(
         "10",
         "orchestrator Edit ~/.claude/settings.json -> silent",
@@ -652,8 +637,13 @@ def case_13(suite):
         "deny",
         WRITER_READ_DENY,
     )
-    tool, tool_input = obsidian("put_content", "note.md")
-    suite.expect("13", "writer obsidian put_content note.md -> silent", writer(tool, tool_input), "silent")
+    vault_note = HOME / "workplace" / "project" / "Obsidian_doc" / "note.md"
+    suite.expect(
+        "13",
+        "writer Write vault note.md -> silent",
+        writer("Write", write_input(str(vault_note))),
+        "silent",
+    )
 
 
 def case_14(suite, extra_dirs):
@@ -767,17 +757,6 @@ def case_15(suite):
         "deny",
         ORCH_DOC_DENY,
     )
-
-
-def case_16(suite):
-    tool, tool_input = obsidian("delete_file", "note.md")
-    for label, body in (
-        ("orchestrator", orchestrator(tool, tool_input)),
-        ("writer", writer(tool, tool_input)),
-        ("reader", reader(tool, tool_input)),
-        ("other", other(tool, tool_input)),
-    ):
-        suite.expect("16", f"{label} obsidian_delete_file -> ask", body, "ask", DELETE_ASK)
 
 
 def case_17(suite):
@@ -1115,9 +1094,6 @@ def case_22(suite, extra_dirs):
     code = os.path.normpath(str(p / "src" / "a.py"))
     doc = os.path.normpath(str(p / "docs" / "guide.md"))
     spec = os.path.normpath(str(p / ".claude" / "specs" / "t.md"))
-    vault_note = os.path.normpath(
-        os.path.join(os.path.expanduser("~"), "workplace/project/Obsidian_doc", "note.md")
-    )
     raw = "\n" + ("A" * 250)
     expected_command = "\\n" + ("A" * 199)
 
@@ -1274,54 +1250,6 @@ def case_22(suite, extra_dirs):
         reason=CURSOR_AGENT_DENY[:120],
         command=cursor_cmd,
         bash=True,
-    )
-
-    read_tool, read_input_body = obsidian("get_file_contents", "note.md")
-    obs_log, obs_env = _fresh_env(extra_dirs)
-    suite.expect(
-        "22",
-        "obsidian read deny logged",
-        orchestrator(read_tool, read_input_body),
-        "deny",
-        read_deny("reading the vault from the main thread"),
-        env_extra=obs_env,
-    )
-    check_audit(
-        suite,
-        "22",
-        "obsidian read deny record",
-        obs_log,
-        role="orchestrator",
-        agent_type="",
-        tool=read_tool,
-        path=vault_note,
-        decision="deny",
-        reason=read_deny("reading the vault from the main thread")[:120],
-        bash=False,
-    )
-
-    ask_tool, ask_input = obsidian("delete_file", "note.md")
-    ask_log, ask_env = _fresh_env(extra_dirs)
-    suite.expect(
-        "22",
-        "obsidian ask logged",
-        orchestrator(ask_tool, ask_input),
-        "ask",
-        DELETE_ASK,
-        env_extra=ask_env,
-    )
-    check_audit(
-        suite,
-        "22",
-        "obsidian ask record",
-        ask_log,
-        role="orchestrator",
-        agent_type="",
-        tool=ask_tool,
-        path=vault_note,
-        decision="ask",
-        reason=DELETE_ASK[:120],
-        bash=False,
     )
 
     fail_root, good_log = fresh_log("phase5b-logfail-")
@@ -2358,6 +2286,132 @@ def case_28(suite):
             "deny",
             main_reason,
         )
+
+
+def case_29(suite, extra_dirs):
+    """Runtime logs, file-writer vault checks, and PRD source.json."""
+    home = Path(os.path.realpath(os.path.expanduser("~")))
+    room = home / ".cache" / "prd-review-chat-room" / "room"
+    peer = room / "peer.log"
+    host = room / "host.log"
+    roster = room / "roster.tsv"
+    task = "/private/tmp/claude-501/p/s/tasks/a.output"
+    bash_read = read_deny("reading files or full diffs through Bash")
+    allowed = (
+        f"tail -n 40 {peer}",
+        f"tail -f {peer}",
+        f"tail -n +5 {host} | grep x",
+        f"cat {roster}",
+        f"tail {task}",
+    )
+    denied = (
+        "tail -f ~/.ssh/config",
+        f"cat {peer} {suite.project / 'src' / 'a.py'}",
+        f"cat $(echo {peer})",
+        f"find {room}",
+    )
+    log_path, env = _fresh_env(extra_dirs)
+    suite.expect(
+        "29",
+        "orchestrator tail review-room log -> silent",
+        orchestrator("Bash", bash(allowed[0])),
+        "silent",
+        env_extra=env,
+    )
+    records = log_records(log_path)
+    suite.check(
+        "29",
+        "runtime-log read is logged allow-runtime-log",
+        len(records) == 1 and records[0].get("decision") == "allow-runtime-log",
+        f"records={records!r}",
+    )
+    for command in allowed[1:]:
+        suite.expect(
+            "29",
+            f"orchestrator Bash {command} -> silent",
+            orchestrator("Bash", bash(command)),
+            "silent",
+        )
+    for command in denied:
+        suite.expect(
+            "29",
+            f"orchestrator Bash {command} -> deny",
+            orchestrator("Bash", bash(command)),
+            "deny",
+            bash_read,
+        )
+
+    budget_log, budget_env = _fresh_env(extra_dirs, {
+        "CLAUDE_PROJECT_DIR": str(home),
+        "CLAUDE_ROUTING_MODE": "task-aware",
+    })
+    doc = home / "runtime-budget.md"
+    suite.expect(
+        "29",
+        "task-aware Read of a home document charges the budget",
+        payload(
+            "Read",
+            {"file_path": str(doc), "offset": 1, "limit": 5},
+            session_id="runtime-log-budget",
+        ),
+        "silent",
+        env_extra=budget_env,
+    )
+    charged = log_records(budget_log)
+    suite.check(
+        "29",
+        "home document Read logged one budget file",
+        len(charged) == 1
+        and charged[0].get("decision") == "allow-budget"
+        and charged[0].get("budget_files") == 1,
+        f"records={charged!r}",
+    )
+    suite.expect(
+        "29",
+        "Read of a review-room log from HOME does not charge",
+        payload(
+            "Read",
+            {"file_path": str(host), "offset": 1, "limit": 5},
+            session_id="runtime-log-budget",
+        ),
+        "silent",
+        env_extra=budget_env,
+    )
+    after = log_records(budget_log)
+    suite.check(
+        "29",
+        "runtime-log Read did not increment the budget",
+        after == charged,
+        f"records={after!r}",
+    )
+
+    prd = home / "workplace" / "OlaChat" / "PRD" / "pt-prd" / "房间相关" / "PZ-demo" / "source.json"
+    foo = home / "workplace" / "project" / "Obsidian_doc" / "foo.json"
+    suite.expect(
+        "29",
+        "writer Read PRD source.json -> silent",
+        writer("Read", read_input(str(prd))),
+        "silent",
+    )
+    suite.expect(
+        "29",
+        "writer Edit PRD source.json -> silent",
+        writer("Edit", write_input(str(prd))),
+        "silent",
+    )
+    suite.expect(
+        "29",
+        "writer Read vault foo.json -> deny",
+        writer("Read", read_input(str(foo))),
+        "deny",
+        WRITER_READ_DENY,
+    )
+    suite.expect(
+        "29",
+        "writer Edit vault foo.json -> silent",
+        writer("Edit", write_input(str(foo))),
+        "silent",
+    )
 
 
 if __name__ == "__main__":

@@ -47,17 +47,12 @@ ORCH_BASH_WRITE_DENY = (
     "Not allowed here: writing documents through Bash. "
     "Give the file-writer subagent (Agent tool) the exact files and changes."
 )
-VAULT_READ_DENY = (
-    "Not allowed here: reading the vault from the main thread. "
-    "Ask the file-reader subagent (Agent tool); batch your questions."
-)
 BASH_READ_DENY = (
     "Not allowed here: reading files or full diffs through Bash. "
     "Ask the file-reader subagent (Agent tool); batch your questions."
 )
 WRITER_SEARCH_DENY = "file-writer may not search. Ask the file-reader subagent (Agent tool)."
 WRITER_READ_DENY = "file-writer may only Read documents."
-WRITER_OBSIDIAN_READ_DENY = "file-writer may not read the vault through Obsidian."
 WRITER_BASH_DENY = "file-writer has no shell. Report what you could not do."
 READER_BASH_DENY = "file-reader may only run ~/.claude/hooks/bin/safe-read."
 STATE_DENY = "Specs, memory and plans belong to the orchestrator. Report back instead."
@@ -871,8 +866,6 @@ def test_small_edits(suite):
         world = World(root)
         vault = world.home / "workplace" / "project" / "Obsidian_doc"
         vault.mkdir(parents=True)
-        note = vault / "note.md"
-        note.write_text("note\n", encoding="utf-8")
         canvas = vault / "board.canvas"
         canvas.write_text("{}\n", encoding="utf-8")
         first = world.project / "docs" / "edit.md"
@@ -993,34 +986,6 @@ def test_small_edits(suite):
         expect(
             suite, world, "4", "vault canvas edits stay denied",
             orch("Edit", {"file_path": str(canvas), "old_string": "a\n", "new_string": "b\n"}, "edit-canvas"),
-            "deny",
-            ORCH_DOC_DENY,
-        )
-        expect(
-            suite, world, "4", "append of 20 lines is allowed",
-            orch("mcp__mcp-obsidian__obsidian_append_content", {"filepath": "note.md", "content": lines(20)}, "edit-append"),
-            "silent",
-        )
-        expect(
-            suite, world, "4", "append of 21 lines is denied",
-            orch("mcp__mcp-obsidian__obsidian_append_content", {"filepath": "note.md", "content": lines(21)}, "edit-append"),
-            "deny",
-            ORCH_DOC_DENY,
-        )
-        expect(
-            suite, world, "4", "patch of one line on the same note is allowed",
-            orch("mcp__mcp-obsidian__obsidian_patch_content", {
-                "filepath": "note.md",
-                "operation": "replace",
-                "target_type": "heading",
-                "target": "Title",
-                "content": "x\n",
-            }, "edit-patch"),
-            "silent",
-        )
-        expect(
-            suite, world, "4", "put_content stays denied",
-            orch("mcp__mcp-obsidian__obsidian_put_content", {"filepath": "note.md", "content": "x\n"}, "edit-put"),
             "deny",
             ORCH_DOC_DENY,
         )
@@ -1271,13 +1236,6 @@ def test_agent_permissions(suite):
             expect(suite, world, "7", "%s writer Read code denied" % mode, writer("Read", {"file_path": str(code)}), "deny", WRITER_READ_DENY, extra)
             expect(suite, world, "7", "%s writer Read outside denied" % mode, writer("Read", {"file_path": str(outside)}), "deny", WRITER_READ_DENY, extra)
             expect(suite, world, "7", "%s writer Read skill denied" % mode, writer("Read", {"file_path": str(skill)}), "deny", WRITER_READ_DENY, extra)
-            expect(
-                suite, world, "7", "%s writer obsidian read denied" % mode,
-                writer("mcp__mcp-obsidian__obsidian_get_file_contents", {"filepath": "note.md"}),
-                "deny",
-                WRITER_OBSIDIAN_READ_DENY,
-                extra,
-            )
             expect(suite, world, "7", "%s writer Edit document still allowed" % mode, writer("Edit", {"file_path": str(doc)}), "silent", extra=extra)
             expect(
                 suite, world, "7", "%s writer Write state still denied" % mode,
@@ -1321,13 +1279,6 @@ def test_agent_permissions(suite):
             "deny",
             READ_DENY,
             extra={"CLAUDE_ROUTING_SCOPE": "pilots", "CLAUDE_ROUTING_MODE": "strict"},
-        )
-        expect(
-            suite, world, "7", "scoped orchestrator vault read stays denied",
-            orch("mcp__mcp-obsidian__obsidian_get_file_contents", {"filepath": "note.md"}),
-            "deny",
-            VAULT_READ_DENY,
-            {"CLAUDE_ROUTING_SCOPE": "pilots"},
         )
         expect(
             suite, world, "7", "scoped orchestrator Bash read of a pilot stays denied",

@@ -466,7 +466,6 @@ def test_role_tools(suite):
         "Write",
         "Edit",
         "Agent",
-        "mcp__mcp-obsidian__obsidian_put_content",
         "Workflow",
     )
     world = base.World()

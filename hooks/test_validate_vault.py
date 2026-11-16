@@ -27,10 +27,6 @@ FIXTURE = ROOT / "fixtures" / "cursor-pretooluse-write.json"
 # temp HOME, so point PYTHONPATH at the real site-packages (not the hooks dir).
 YAML_SITE = str(Path(yaml.__file__).resolve().parent.parent)
 BACKUP_NAME = re.compile(r"^(\d{8}T\d{12})-(.+)$")
-APPEND_DENY = (
-    "append/patch is refused for .canvas/.base; "
-    "write the whole file with put_content or Write."
-)
 
 VALID = json.dumps({
     "nodes": [{"id": "a"}, {"id": "b"}],
@@ -75,16 +71,6 @@ def multiedit_body(path, edits):
         "hook_event_name": "PreToolUse",
         "tool_name": "MultiEdit",
         "tool_input": {"file_path": str(path), "edits": edits},
-    }
-
-
-def obsidian_body(op, filepath, **extra):
-    tool_input = {"filepath": filepath}
-    tool_input.update(extra)
-    return {
-        "hook_event_name": "PreToolUse",
-        "tool_name": f"mcp__mcp-obsidian__obsidian_{op}",
-        "tool_input": tool_input,
     }
 
 
@@ -441,34 +427,6 @@ def test_base(world: World):
     )
 
 
-def test_obsidian(world: World):
-    world.expect_silent(
-        "obsidian put_content relative valid canvas -> silent",
-        world.run("pre", obsidian_body("put_content", "nested/ok.canvas", content=VALID)),
-    )
-    world.check(
-        "valid put_content does not create the vault file",
-        not (world.vault / "nested" / "ok.canvas").exists(),
-        "file appeared",
-    )
-
-    bad = world.plant("nested/bad.canvas", VALID)
-    completed = world.run("pre", obsidian_body("put_content", "nested/bad.canvas", content="{"))
-    world.expect_deny("obsidian put_content invalid canvas -> deny", completed, needle="invalid JSON")
-    world.check(
-        "invalid put_content leaves the vault file unchanged",
-        bad.read_text(encoding="utf-8") == VALID,
-        f"text={bad.read_text()!r}",
-    )
-
-    for op in ("append_content", "patch_content"):
-        world.expect_deny(
-            f"obsidian {op} on .canvas -> deny",
-            world.run("pre", obsidian_body(op, "board.canvas", content="x")),
-            exact=APPEND_DENY,
-        )
-
-
 def test_backup(world: World):
     path = world.plant("keep-me.canvas", VALID)
     path.chmod(0o644)
@@ -712,11 +670,74 @@ def test_post(world: World):
     world.expect_silent("--post valid saved .base -> silent", world.run("post", payload))
 
 
+def test_source_json(world: World):
+    path = world.home / "workplace" / "OlaChat" / "PRD" / "pt-prd" / "房间相关" / "PZ-demo" / "source.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    original = '{"ok": 1}\n'
+    path.write_text(original, encoding="utf-8")
+    world.expect_deny(
+        "PRD source.json invalid JSON -> deny",
+        world.run("pre", write_body(path, "{")),
+        needle="invalid JSON",
+    )
+    world.check(
+        "invalid JSON Write leaves the PRD source.json unchanged",
+        unchanged(path, original),
+        path.read_text(encoding="utf-8"),
+    )
+    world.expect_silent(
+        "PRD source.json valid JSON -> silent",
+        world.run("pre", write_body(path, '{"ok": 2}\n')),
+    )
+    backups = world.backups("source.json")
+    world.check(
+        "valid Write of an existing source.json creates a backup",
+        len(backups) == 1 and backups[0].read_text(encoding="utf-8") == original,
+        f"backups={backups!r}",
+    )
+    path.write_text("{", encoding="utf-8")
+    payload = write_body(path, '{"ok": 2}\n')
+    payload["hook_event_name"] = "PostToolUse"
+    completed = world.run("post", payload)
+    try:
+        data = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        data = {}
+    restored = path.read_text(encoding="utf-8")
+    world.check(
+        "--post invalid source.json is blocked and restored",
+        completed.returncode == 0
+        and data.get("decision") == "block"
+        and "invalid JSON" in data.get("reason", "")
+        and restored == original,
+        detail_of(completed) + f" file={restored!r}",
+    )
+    path.write_text('{"ok": 2}\n', encoding="utf-8")
+    payload = write_body(path, "{")
+    payload["hook_event_name"] = "PostToolUse"
+    world.expect_silent(
+        "--post valid source.json -> silent",
+        world.run("post", payload),
+    )
+    world.check(
+        "--post valid source.json leaves the file in place",
+        unchanged(path, '{"ok": 2}\n'),
+        path.read_text(encoding="utf-8"),
+    )
+    other = world.vault / "foo.json"
+    other.write_text("{", encoding="utf-8")
+    world.expect_silent(
+        "vault foo.json is not validated",
+        world.run("pre", write_body(other, "{")),
+    )
+
+
 def test_malformed(world: World):
     samples = (
         ("--pre malformed JSON mentioning .canvas -> exit 2", "pre", '{"file_path": "a.canvas"', 2, True),
         ("--pre malformed JSON mentioning .base -> exit 2", "pre", "not-json .base {", 2, True),
         ("--pre malformed JSON without canvas or base -> exit 0", "pre", "{", 0, False),
+        ("--pre malformed JSON mentioning source.json -> exit 2", "pre", '{"file_path": "source.json"', 2, True),
         ("--pre empty stdin -> exit 0", "pre", "", 0, False),
         ("--pre non-json text -> exit 0", "pre", "not-json", 0, False),
         ("--post malformed JSON mentioning .canvas -> exit 0", "post", '{"file_path": "a.canvas"', 0, False),
@@ -740,12 +761,12 @@ def main():
         test_canvas_writes(world)
         test_edits(world)
         test_base(world)
-        test_obsidian(world)
         test_backup(world)
         test_skips_import(world)
         test_cursor(world)
         test_outside(world)
         test_post(world)
+        test_source_json(world)
         test_malformed(world)
     finally:
         world.cleanup()

@@ -34,7 +34,6 @@ ORCH_BASH_WRITE_DENY = (
 WRITER_BASH_DENY = "file-writer has no shell. Report what you could not do."
 WRITER_SEARCH_DENY = "file-writer may not search. Ask the file-reader subagent (Agent tool)."
 WRITER_READ_DENY = "file-writer may only Read documents."
-WRITER_OBSIDIAN_READ_DENY = "file-writer may not read the vault through Obsidian."
 STATE_DENY = "Specs, memory and plans belong to the orchestrator. Report back instead."
 CURSOR_AGENT_DENY = "Start cursor-agent only through ~/.claude/hooks/bin/cursor-run <spec>."
 ROUTER_PLAN_DENY = "router-plan must be invoked alone with plain arguments."
@@ -886,7 +885,6 @@ def main():
         note_rel = "workplace/project/Obsidian_doc/note.md"
         read_main = read_deny("Read on the main thread")
         bash_read = read_deny("reading files or full diffs through Bash")
-        vault_read = read_deny("reading the vault from the main thread")
 
         suite.expect("1", "orch Read vault note -> deny", orchestrator("Read", {"file_path": note}), "deny", read_main)
         suite.expect("1", "orch Read pt-zh file -> deny", orchestrator("Read", {"file_path": page}), "deny", read_main)
@@ -896,13 +894,6 @@ def main():
             orchestrator("Write", {"file_path": note}),
             "deny",
             ORCH_DOC_DENY,
-        )
-        suite.expect(
-            "1",
-            "orch obsidian get_file_contents -> deny",
-            orchestrator("mcp__mcp-obsidian__obsidian_get_file_contents", {"filepath": "note.md"}),
-            "deny",
-            vault_read,
         )
         suite.expect("1", "orch Read outside md -> silent", orchestrator("Read", {"file_path": outside}), "silent")
         suite.expect("1", "orch Write outside md -> silent", orchestrator("Write", {"file_path": outside}), "silent")
@@ -1131,13 +1122,6 @@ def main():
             "writer Read vault canvas -> silent",
             writer("Read", {"file_path": str(tree["vault"] / "board.canvas")}),
             "silent",
-        )
-        suite.expect(
-            "6",
-            "writer obsidian get_file_contents -> deny",
-            writer("mcp__mcp-obsidian__obsidian_get_file_contents", {"filepath": "note.md"}),
-            "deny",
-            WRITER_OBSIDIAN_READ_DENY,
         )
         suite.expect(
             "6",

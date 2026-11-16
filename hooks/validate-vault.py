@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Validate Obsidian .canvas and .base files before and after a write.
+"""Validate Obsidian .canvas and .base files, and PRD feature source.json.
 
 --pre (PreToolUse): deny an invalid would-be file, and back up an existing
-file before a valid write is allowed. --post (PostToolUse): block when the
-saved file is no longer valid. Not registered.
+file before a valid write is allowed. For a feature source.json, also require
+the current file to be JSON when it already exists. --post (PostToolUse):
+block when the saved file is no longer valid. An invalid source.json is
+restored from the newest backup before the block. Not registered.
 
 Cursor payloads are answered before any local import. Other extensions exit
 immediately so this hook stays off the path of ordinary writes.
@@ -17,19 +19,6 @@ import sys
 
 sys.dont_write_bytecode = True
 
-OBSIDIAN_PREFIX = "mcp__mcp-obsidian__obsidian_"
-APPEND_TOOLS = {
-    "mcp__mcp-obsidian__obsidian_append_content",
-    "mcp__mcp-obsidian__obsidian_patch_content",
-}
-PUT_TOOLS = {
-    "Write",
-    "mcp__mcp-obsidian__obsidian_put_content",
-}
-APPEND_DENY = (
-    "append/patch is refused for .canvas/.base; "
-    "write the whole file with put_content or Write."
-)
 _BACKUP_NAME = re.compile(r"^(\d{8}T\d{12})-(.+)$")
 
 
@@ -44,11 +33,14 @@ def mode_from(argv) -> str:
 
 
 def path_extension(path: str) -> str:
-    base = os.path.basename(path).lower()
-    if base.endswith(".canvas"):
+    base = os.path.basename(path)
+    lower = base.lower()
+    if lower.endswith(".canvas"):
         return ".canvas"
-    if base.endswith(".base"):
+    if lower.endswith(".base"):
         return ".base"
+    if base == "source.json":
+        return ".json"
     return ""
 
 
@@ -56,8 +48,6 @@ def target_extension(tool: str, ti) -> str:
     if not isinstance(ti, dict):
         return ""
     raw = ti.get("file_path") or ti.get("notebook_path")
-    if not raw and tool.startswith(OBSIDIAN_PREFIX):
-        raw = ti.get("filepath")
     if not isinstance(raw, str) or raw == "":
         return ""
     return path_extension(raw)
@@ -220,11 +210,21 @@ def validate_base(text: str):
     return None
 
 
+def validate_json_file(text: str):
+    try:
+        json.loads(text)
+    except json.JSONDecodeError as exc:
+        return f"invalid JSON: {exc}"
+    return None
+
+
 def validate(ext: str, text: str):
     if ext == ".canvas":
         return validate_canvas(text)
     if ext == ".base":
         return validate_base(text)
+    if ext == ".json":
+        return validate_json_file(text)
     return f"unsupported extension {ext}"
 
 
@@ -249,11 +249,63 @@ def apply_edits(text: str, edits):
     return text
 
 
+def restore_backup(dest: str, backup: str) -> None:
+    with open(backup, "rb") as handle:
+        data = handle.read()
+    fd = os.open(dest, os.O_WRONLY | os.O_TRUNC)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def pre_check_source_json(tool: str, ti: dict, lex: str, real: str) -> int:
+    """Back up a feature source.json and require JSON before the write.
+
+    An existing file must already be valid JSON. The would-be Write or Edit
+    must be valid JSON too.
+    """
+    located = locate(lex, real)
+    if located is not None:
+        try:
+            current = read_text(located)
+        except UnicodeDecodeError as exc:
+            return deny_invalid(f"invalid text: {exc}")
+        error = validate_json_file(current)
+        if error:
+            return deny_invalid(error)
+    if tool == "Write":
+        content = ti.get("content")
+        if not isinstance(content, str):
+            return deny_invalid("content must be a string")
+        error = validate_json_file(content)
+        if error:
+            return deny_invalid(error)
+        return backup_if_exists(lex, real)
+    if tool in ("Edit", "MultiEdit"):
+        if located is None:
+            return 0
+        if tool == "MultiEdit":
+            edits = ti.get("edits")
+            if not isinstance(edits, list):
+                return deny_invalid("MultiEdit edits must be a list")
+        else:
+            edits = [ti]
+        updated = apply_edits(read_text(located), edits)
+        if updated is None:
+            return 0
+        error = validate_json_file(updated)
+        if error:
+            return deny_invalid(error)
+        return backup_if_exists(lex, real)
+    return deny_invalid(f"cannot validate {tool}")
+
+
 def pre_check(tool: str, ti: dict, lex: str, real: str) -> int:
-    if tool in APPEND_TOOLS:
-        return deny(APPEND_DENY)
+    if path_extension(lex) == ".json":
+        return pre_check_source_json(tool, ti, lex, real)
     ext = path_extension(lex)
-    if tool in PUT_TOOLS:
+    if tool == "Write":
         content = ti.get("content")
         if not isinstance(content, str):
             return deny_invalid("content must be a string")
@@ -299,6 +351,20 @@ def post_check(lex: str, real: str) -> int:
     if not error:
         return 0
     backup = newest_backup(os.path.basename(lex)) or "none"
+    if ext == ".json" and backup != "none":
+        src = locate(lex, real)
+        if src is not None:
+            try:
+                restore_backup(src, backup)
+            except Exception as exc:
+                error = f"{error} (restore failed: {exc})"
+            else:
+                reason = (
+                    f"{lex} is now invalid: {error}. "
+                    f"Restored it from the latest backup in ~/.claude/backup/vault/ ({backup})."
+                )
+                print(json.dumps({"decision": "block", "reason": reason}), flush=True)
+                return 0
     reason = (
         f"{lex} is now invalid: {error}. "
         f"Restore it from the latest backup in ~/.claude/backup/vault/ ({backup})."
@@ -326,6 +392,12 @@ def main(argv=None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if "source.json" in raw:
+            print(
+                "validate-vault: malformed JSON mentions source.json",
+                file=sys.stderr,
+            )
+            return 2
         return 0
 
     if not isinstance(data, dict):
@@ -343,7 +415,7 @@ def main(argv=None) -> int:
     if not isinstance(tool, str):
         tool = ""
     ext = target_extension(tool, data.get("tool_input"))
-    if ext not in (".canvas", ".base"):
+    if ext not in (".canvas", ".base", ".json"):
         return 0
 
     try:

@@ -19,7 +19,6 @@ CODE_EXT = (
 
 HOME = os.path.expanduser("~")
 VAULT_ROOTS = [os.path.join(HOME, "workplace/project/Obsidian_doc")]
-OBSIDIAN_MCP_VAULT = VAULT_ROOTS[0]
 ASSET_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".heic", ".pdf",
              ".mp3", ".m4a", ".wav", ".ogg", ".mp4", ".mov", ".webm"}
 SPEC_EXT = {".md", ".diff", ".patch", ".txt", ".json"}
@@ -76,6 +75,13 @@ REGISTRY = {
     # has already dropped empty, "." and ".." before this match runs.
     "data": [
         "~/workplace/OlaChat/InfoTank/data/*/source.json",
+    ],
+    # Predicate only. Not a class: _classify does not consult this list,
+    # and STRICTNESS is unchanged.
+    "runtime_log": [
+        "~/.cache/prd-review-chat-room/**",
+        "/private/tmp/claude-*/**/tasks/*.output",
+        "/tmp/claude-*/**/tasks/*.output",
     ],
 }
 
@@ -525,6 +531,75 @@ def match(p, pattern):
     return PurePath(p).full_match(pattern)
 
 
+def _home_path_variants(path):
+    """The given path plus the real HOME spelling, when HOME is a symlink."""
+    real_home = os.path.realpath(HOME)
+    if real_home != HOME and (path == HOME or path.startswith(HOME + os.sep)):
+        return [path, real_home + path[len(HOME):]]
+    return [path]
+
+
+def _expand_shell_home(path):
+    """Expand a leading $HOME or ${HOME}. Other text is left for expanduser."""
+    if path == "$HOME" or path == "${HOME}":
+        return HOME
+    if path.startswith("$HOME/") or path.startswith("$HOME\\"):
+        return HOME + path[len("$HOME"):]
+    if path.startswith("${HOME}/") or path.startswith("${HOME}\\"):
+        return HOME + path[len("${HOME}"):]
+    return path
+
+
+def runtime_log_patterns():
+    patterns = []
+    for pattern in REGISTRY["runtime_log"]:
+        expanded = pattern.replace("~", HOME)
+        patterns.extend(_home_path_variants(expanded))
+    return patterns
+
+
+def is_runtime_log(path) -> bool:
+    """True when both the literal path and its realpath match a runtime log.
+
+    Resolution follows resolve_target (expanduser, project-relative, normpath,
+    realpath). A symlink that leaves the runtime-log entries is not one.
+    """
+    if not isinstance(path, str) or path.strip() == "":
+        return False
+    found = resolve_target("Read", {"file_path": _expand_shell_home(path)})
+    if not found:
+        return False
+    lex, real = found
+    patterns = runtime_log_patterns()
+    return (
+        any(match(lex, pattern) for pattern in patterns)
+        and any(match(real, pattern) for pattern in patterns)
+    )
+
+
+def _feature_source_roots():
+    roots = [os.path.normpath(os.path.join(HOME, "workplace", "OlaChat", "PRD", "pt-prd"))]
+    roots.extend(os.path.normpath(root) for root in VAULT_ROOTS)
+    found = []
+    for root in roots:
+        found.extend(_home_path_variants(root))
+    return found
+
+
+def _is_feature_source(path) -> bool:
+    """source.json directly inside a feature directory under a PRD or vault root.
+
+    The file's parent is under the root, so `<root>/source.json` stays code.
+    InfoTank `data/*/source.json` is classified earlier as data.
+    """
+    if os.path.basename(path) != "source.json":
+        return False
+    for root in _feature_source_roots():
+        if match(path, root + "/*/**/source.json"):
+            return True
+    return False
+
+
 _TASK_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _TS_RE = re.compile(r"^\d{8}-\d{6}-\d{6}$")
 _RUN_JSON_MAX = 65536
@@ -714,8 +789,6 @@ def resolve_target(tool, ti):
     """-> (literal, real) absolute paths, or None if the call has no target path."""
     ti = ti or {}
     raw = ti.get("file_path") or ti.get("notebook_path")
-    if not raw and tool.startswith("mcp__mcp-obsidian__") and ti.get("filepath"):
-        raw = os.path.join(OBSIDIAN_MCP_VAULT, ti["filepath"])
     if not raw:
         return None
     p = os.path.expanduser(raw.replace("\\", "/"))
@@ -730,6 +803,8 @@ def _classify(p):
             return cls
         if cls == "state" and is_spec(p, proj):
             return "state"
+    if _is_feature_source(p):
+        return "vault_structured"
     vault = next((v for v in VAULT_ROOTS if under(p, v)), None)
     if not (under(p, proj) or vault):
         # Outside the workspace: documents need approval, code stays code (deny).
@@ -759,7 +834,6 @@ __all__ = [
     "CODE_EXT",
     "HOME",
     "VAULT_ROOTS",
-    "OBSIDIAN_MCP_VAULT",
     "ASSET_EXT",
     "SPEC_EXT",
     "STRICTNESS",
@@ -787,6 +861,8 @@ __all__ = [
     "is_spec",
     "under",
     "resolve_target",
+    "runtime_log_patterns",
+    "is_runtime_log",
     "classify_path",
     "classify_write_target",
 ]

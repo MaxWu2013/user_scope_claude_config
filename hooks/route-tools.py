@@ -47,21 +47,6 @@ def is_cursor_runtime(d) -> bool:
 
 READ_TOOLS = {"Read", "Grep", "Glob"}
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-OBSIDIAN_PREFIX = "mcp__mcp-obsidian__obsidian_"
-OBSIDIAN_READ_OPS = {
-    "get_file_contents",
-    "batch_get_file_contents",
-    "simple_search",
-    "complex_search",
-    "search_by_tag",
-    "list_files_in_dir",
-    "list_files_in_vault",
-    "get_frontmatter",
-    "get_periodic_note",
-    "get_recent_periodic_notes",
-    "get_recent_changes",
-}
-OBSIDIAN_WRITE_OPS = {"put_content", "append_content", "patch_content"}
 # `data` (InfoTank source.json) is intentionally absent: silent and unlogged.
 ROUTED_WRITE_CLASSES = {"document", "vault_structured", "state"}
 READ_ALLOW_CLASSES = {"state", "control", "skill_config", "outside"}
@@ -88,7 +73,6 @@ ROUTER_PLAN_MAIN_ONLY = "router-plan is main-session only"
 ROUTER_PLAN_DENY = "router-plan must be invoked alone with plain arguments."
 WRITER_SEARCH_DENY = "file-writer may not search. Ask the file-reader subagent (Agent tool)."
 WRITER_READ_DENY = "file-writer may only Read documents."
-WRITER_OBSIDIAN_READ_DENY = "file-writer may not read the vault through Obsidian."
 WRITER_READ_CLASSES = {"document", "vault_structured"}
 EXPLORE_AGENT_DENY = "Explore is off in strict mode; use file-reader."
 
@@ -250,7 +234,7 @@ def emit(decision, reason):
     return 0
 
 
-# Filled in by decide() before a tool handler runs. deny/ask read it.
+# Filled in by decide() before a tool handler runs. deny reads it.
 _LOG = {
     "role": "",
     "agent_type": "",
@@ -285,14 +269,6 @@ def deny(reason):
     except Exception:
         pass
     return emit("deny", reason)
-
-
-def ask(reason):
-    try:
-        _log_decision("ask", reason)
-    except Exception:
-        pass
-    return emit("ask", reason)
 
 
 def read_deny(subject, extra=""):
@@ -431,7 +407,7 @@ def _arm_log(role, d, tool, ti, paths):
     elif tool in READ_TOOLS:
         literal, _real = resolve_read_target(tool, ti, paths.project_dir)
         path = literal or None
-    elif tool in WRITE_TOOLS or tool.startswith(OBSIDIAN_PREFIX):
+    elif tool in WRITE_TOOLS:
         found = logged_path(tool, ti, paths.resolve_target)
         path = found or None
     _LOG["role"] = role
@@ -508,6 +484,10 @@ def read_allowed(literal, real, paths):
     # the workspace classify as code (not outside) and stay readable. Deny
     # covers the project dir itself and document / vault_structured /
     # vault_asset / code inside the project or a vault.
+    # Runtime logs are exempt either way, and a Read of one does not charge
+    # the budget (the caller returns before _allow_read).
+    if paths.is_runtime_log(literal) and paths.is_runtime_log(real):
+        return True
     names = claude_md_paths(paths.project_dir)
     if os.path.normpath(literal) in names or os.path.normpath(real) in names:
         return True
@@ -525,7 +505,7 @@ def logged_path(tool, ti, resolve_target):
     resolved = resolve_target(tool, ti)
     if resolved:
         return resolved[0]
-    raw = ti.get("file_path") or ti.get("notebook_path") or ti.get("filepath") or ""
+    raw = ti.get("file_path") or ti.get("notebook_path") or ""
     return raw if isinstance(raw, str) else ""
 
 
@@ -845,22 +825,11 @@ def _changed_lines(tool, ti):
                 return None
             total += max(_text_lines(old), _text_lines(new))
         return total
-    if tool.startswith(OBSIDIAN_PREFIX):
-        op = tool[len(OBSIDIAN_PREFIX):]
-        if op in ("append_content", "patch_content"):
-            content = ti.get("content")
-            if not isinstance(content, str):
-                return None
-            return _text_lines(content)
     return None
 
 
 def _small_edit_eligible(tool):
-    if tool in ("Edit", "MultiEdit"):
-        return True
-    if tool.startswith(OBSIDIAN_PREFIX):
-        return tool[len(OBSIDIAN_PREFIX):] in ("append_content", "patch_content")
-    return False
+    return tool in ("Edit", "MultiEdit")
 
 
 def _charge_edit(session_id, real, changed):
@@ -1454,6 +1423,110 @@ def _without_stdin_filters(body, scanned, scrub):
     return "".join(out)
 
 
+_RUNTIME_READ_CMDS = {"tail", "head", "cat", "grep", "wc"}
+_RUNTIME_VALUE_SHORT = {
+    "tail": {"n", "c"},
+    "head": {"n", "c"},
+    "cat": set(),
+    "wc": set(),
+    "grep": _GREP_VALUE_SHORT,
+}
+_RUNTIME_VALUE_LONG = {
+    "tail": {"lines", "bytes", "sleep-interval", "pid", "max-unchanged-stats"},
+    "head": {"lines", "bytes"},
+    "cat": set(),
+    "wc": {"files0-from"},
+    "grep": _GREP_VALUE_LONG,
+}
+_RUNTIME_META = ("$(", "`", "<(", ">(")
+
+
+def _runtime_file_operands(cmd, args):
+    """File operands of one read command, or None when the options are broken.
+
+    grep's first non-option argument is the pattern, not a file. Option
+    values (`-n 40`, `-n +5`, `-c N`) are skipped. Flags (`-f`, `-F`) are not
+    operands.
+    """
+    value_short = _RUNTIME_VALUE_SHORT[cmd]
+    value_long = _RUNTIME_VALUE_LONG[cmd]
+    operands = []
+    end_opts = False
+    i = 0
+    n = len(args)
+    while i < n:
+        tok = args[i]
+        if end_opts or tok == "-" or not tok.startswith("-"):
+            operands.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            end_opts = True
+            i += 1
+            continue
+        if tok.startswith("--"):
+            name, eq, _val = tok[2:].partition("=")
+            if name in value_long and not eq:
+                taken = _take_attached_or_next(args, i, "")
+                if taken is None:
+                    return None
+                i = taken[1]
+                continue
+            i += 1
+            continue
+        cluster = tok[1:]
+        j = 0
+        consumed = None
+        while j < len(cluster):
+            opt = cluster[j]
+            if opt in value_short:
+                taken = _take_attached_or_next(args, i, cluster[j + 1:])
+                if taken is None:
+                    return None
+                consumed = taken[1]
+                break
+            j += 1
+        i = i + 1 if consumed is None else consumed
+    if cmd == "grep":
+        return operands[1:]
+    return operands
+
+
+def _segment_is_runtime_log_read(segment, paths):
+    try:
+        tokens = shlex.split(_scrub_unquoted(segment, paths.scrub_command), posix=True)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    cmd = os.path.basename(tokens[0].replace("\\", "/"))
+    if cmd not in _RUNTIME_READ_CMDS:
+        return False
+    files = _runtime_file_operands(cmd, tokens[1:])
+    if not files:
+        return False
+    return all(paths.is_runtime_log(item) for item in files)
+
+
+def _bash_reads_only_runtime_logs(raw, filtered, paths):
+    """True when every remaining segment reads only runtime logs.
+
+    Piped stdin filters are already blanked. A segment with no file, a
+    non-runtime-log operand, or another command is not an allowance.
+    Command substitution and process redirection are rejected outright.
+    """
+    if any(token in raw for token in _RUNTIME_META):
+        return False
+    saw = False
+    for kind, text, _reached in _shell_tokens(filtered):
+        if kind != "seg" or text.strip() == "":
+            continue
+        if not _segment_is_runtime_log_read(text, paths):
+            return False
+        saw = True
+    return saw
+
+
 def _router_plan_result(role, raw):
     """Allow, deny, or None when the command is not router-plan."""
     verdict = router_plan_verdict(role, raw)
@@ -1511,25 +1584,16 @@ def handle_bash(role, d, raw, paths):
     planned = _router_plan_result(role, raw)
     if planned is not None:
         return planned
-    if READ_CMD.search(_without_stdin_filters(body, scanned, paths.scrub_command)):
+    filtered = _without_stdin_filters(body, scanned, paths.scrub_command)
+    if READ_CMD.search(filtered):
+        if _bash_reads_only_runtime_logs(raw, filtered, paths):
+            _log_allowance("allow-runtime-log", None)
+            return 0
         return read_deny("reading files or full diffs through Bash")
     return _orch_bash_document_writes(scanned, paths)
 
 
-def handle_obsidian(role, d, tool, op, ti, paths, mode, session_id):
-    if op in OBSIDIAN_READ_OPS:
-        if role == "orchestrator":
-            return read_deny("reading the vault from the main thread")
-        if role == "file-writer":
-            return deny(WRITER_OBSIDIAN_READ_DENY)
-        return 0
-    if op in OBSIDIAN_WRITE_OPS:
-        return handle_write(role, d, tool, ti, paths, mode, session_id)
-    return ask(f"Unclassified Obsidian operation '{op}'. Approve manually.")
-
-
 _PT_ZH = "~/workplace/OlaChat/H5_repo/pt-zh-web-page"
-_OBSIDIAN_SCOPE_PREFIX = "mcp__mcp-obsidian__"
 _CMD_BEFORE = set(" \t\n\r\"'`|&;<>()=$")
 _CMD_AFTER = _CMD_BEFORE | {"/"}
 
@@ -1642,11 +1706,7 @@ def _bash_pilot(data, ti, paths, pilots):
     return _pilot_in_command(command, pilots)
 
 
-def _pilot_for_call(tool, ti, paths, vaults, pilots, data):
-    if tool.startswith(_OBSIDIAN_SCOPE_PREFIX):
-        if not vaults:
-            raise RuntimeError("no vault root")
-        return vaults[0][0]
+def _pilot_for_call(tool, ti, paths, pilots, data):
     if tool in READ_TOOLS:
         if _read_raw(tool, ti) is None:
             return None
@@ -1685,7 +1745,7 @@ def _scope_decision(data, paths):
     Agent spawns are decided even when routing-reads is off. Fail open:
     callers catch errors and exit 0.
     """
-    vaults, pilots = _scope_entries(paths.VAULT_ROOTS)
+    _vaults, pilots = _scope_entries(paths.VAULT_ROOTS)
     project = paths.project_dir()
     if _matched_root(project, pilots, paths.under):
         return "stop"
@@ -1709,7 +1769,7 @@ def _scope_decision(data, paths):
         # Spawn policy applies in every non-pilot project, not only when
         # routing-reads is on and not only when the call touches a pilot.
         return "decide"
-    matched = _pilot_for_call(tool, ti, paths, vaults, pilots, data)
+    matched = _pilot_for_call(tool, ti, paths, pilots, data)
     if matched is None:
         return "local"
     _absolutize_tool_input(ti, project)
@@ -1797,8 +1857,6 @@ def decide(d, paths):
     mode, _source = paths.resolve_routing_mode()
     session_id = d.get("session_id")
 
-    if tool.startswith(OBSIDIAN_PREFIX):
-        return handle_obsidian(role, d, tool, tool[len(OBSIDIAN_PREFIX):], ti, paths, mode, session_id)
     if tool in READ_TOOLS:
         return handle_read(role, d, tool, ti, paths, mode, session_id)
     if tool in WRITE_TOOLS:
@@ -1952,6 +2010,7 @@ def main():
             scrub_command,
             strip_heredoc_bodies,
             under,
+            is_runtime_log,
         )
     except Exception:
         return 0
@@ -1972,6 +2031,7 @@ def main():
         scrub_command=scrub_command,
         strip_heredoc_bodies=strip_heredoc_bodies,
         under=under,
+        is_runtime_log=is_runtime_log,
     )
 
     try:

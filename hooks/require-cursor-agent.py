@@ -38,11 +38,6 @@ except ImportError:
 
 
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-OBSIDIAN_WRITE_TOOLS = {
-    "mcp__mcp-obsidian__obsidian_put_content",
-    "mcp__mcp-obsidian__obsidian_append_content",
-    "mcp__mcp-obsidian__obsidian_patch_content",
-}
 ASK_CLASSES = {"control", "outside", "vault_asset"}
 ASK_REASON = "needs your approval (routing control plane / outside workspace / vault asset)."
 SILENT_ALLOW = {"state", "vault_structured", "document", "data"}
@@ -281,6 +276,7 @@ def decide(hook_input):
             extract_paths_from_command,
             resolve_target,
             project_dir,
+            is_runtime_log,
         )
     except ImportError:
         return deny()
@@ -295,7 +291,7 @@ def decide(hook_input):
     tool = (d.get("tool_name") or "").strip()
     ti = d.get("tool_input") or {}
 
-    if tool in WRITE_TOOLS or tool in OBSIDIAN_WRITE_TOOLS:
+    if tool in WRITE_TOOLS:
         cls = classify_write_target(tool, ti)
         resolved = resolve_target(tool, ti)
         path = resolved[0] if resolved else ""
@@ -339,7 +335,10 @@ def decide(hook_input):
             return 0
         paths = extract_paths_from_command(processed_cmd)
         if paths:
-            if all(classify_path(p) in ("document", "state") for p in paths):
+            if all(
+                classify_path(p) in ("document", "state") or is_runtime_log(p)
+                for p in paths
+            ):
                 return 0
             return deny()
         # Write-like command but no clear path → fail closed (heredocs, vars).
