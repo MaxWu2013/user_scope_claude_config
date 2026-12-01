@@ -124,5 +124,11 @@ with tempfile.TemporaryDirectory() as tmp:
     checks["G12 consumers in hooks, settings and workflow copies"] = \
         files == {"route.py", "settings.json", "wf-demo.json"}
 
-print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
-sys.exit(0 if all(checks.values()) else 1)
+def test_set3_fixes():
+    failed = [k for k, v in checks.items() if not v]
+    assert not failed, failed
+
+
+if __name__ == "__main__":
+    print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
+    sys.exit(0 if all(checks.values()) else 1)

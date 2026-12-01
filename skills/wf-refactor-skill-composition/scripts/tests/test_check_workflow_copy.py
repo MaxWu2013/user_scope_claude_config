@@ -215,7 +215,61 @@ with _tf.TemporaryDirectory() as _d:
     checks["own documented mode is not an override"] = "execute_override" not in own
     checks["per-caller restriction is still an override"] = "execute_override" in other
 
-print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
-if not all(checks.values()):
-    print(kinds)
-sys.exit(0 if all(checks.values()) else 1)
+d31_bad = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Report", prompt="Write the report to a temp file, then continue."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 temp write with no location"] = \
+    [f["check"] for f in cwc.check(d31_bad)] == ["temp_no_saving_dir"]
+d31_good = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Report", prompt="Write the report to $RUN_DIR/report.md, then continue."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 $RUN_DIR path is not a finding"] = cwc.check(d31_good) == []
+d31_rel = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Out", prompt="Write the report to docs/report.md."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 relative path with filename is not a finding"] = cwc.check(d31_rel) == []
+d31_user = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Out", prompt="Write a report to the user."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 write a report to the user is not a finding"] = cwc.check(d31_user) == []
+d31_multiline = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Report", prompt="Write the summary to the user"),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 write summary to user with Report label is not a finding"] = cwc.check(d31_multiline) == []
+d31_neg = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Out",
+         prompt="Do not write to the repo. Write the draft to a temp file."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 negation is per sentence"] = \
+    [f["check"] for f in cwc.check(d31_neg)] == ["temp_no_saving_dir"]
+d31_bare_tmp = build([
+    node("start", "start", label="Start"),
+    node("p", "prompt", label="Out", prompt="Save intermediate results to /tmp/out.json."),
+    node("end", "end", label="End"),
+], [conn("start", "p"), conn("p", "end")])
+checks["D31 bare /tmp file is a finding"] = \
+    [f["check"] for f in cwc.check(d31_bare_tmp)] == ["temp_no_saving_dir"]
+
+
+def test_check_workflow_copy():
+    failed = [k for k, v in checks.items() if not v]
+    assert not failed, failed
+
+
+if __name__ == "__main__":
+    print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
+    if not all(checks.values()):
+        print(kinds)
+    sys.exit(0 if all(checks.values()) else 1)

@@ -33,6 +33,17 @@ If you hand read-only work to a sub-agent (diagnosing other skills in parallel,
 an independent review), call the Agent tool with `model: "sonnet"`. Without it,
 the agent inherits the session's model.
 
+## Temp files
+
+This skill's report, staged diffs and run-state file go in one run folder:
+
+```sh
+RUN_DIR="/tmp/wf-refactor-skill-composition/$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")/${CLAUDE_SESSION_ID}"
+mkdir -p "$RUN_DIR"
+```
+
+Create it with `mkdir -p` before the first write. Claude Code fills in the session ID when this skill loads; it is not a shell variable. If the line above still shows the raw variable or ends in `/`, use the name of the session scratchpad's parent folder (the session UUID). Never leave the session segment empty. A target skill that names no location for its temp files should use the same layout with its frontmatter `name:` in place of `wf-refactor-skill-composition`.
+
 ## Evidence labels
 
 Every claim in the report carries one label and its source:
@@ -87,6 +98,12 @@ These are **mentions**: read each hit to tell a call from a "see also". Also fin
 what the script can't see: built-in agents in prose, plugin skills
 (`plugin:skill`), `/commands`, external CLIs (`cursor-agent`, `codex`, ...),
 Workflow scripts, scripts in other folders.
+
+**Temp files.** From A's steps, list each file a step writes (report, draft,
+staged edit, run state, hand-off, downloaded data) and the location the text
+names. A write with no location, or only a vague one ("a temp file", "scratch",
+bare `/tmp/x`), is D31. A specific location A already names (e.g. the project's
+`.figma_tmp/`) is not.
 
 ### Helpers A should use but doesn't
 
@@ -247,7 +264,9 @@ when the actor is allowed to make that change (D26). Also note:
   an agent, a delegation) — check that its outcome is recorded and a decision
   right after it has a failure branch (D29);
 - the shape of the graph — straight runs of 3+ nodes that only carry content
-  inflate the control graph (D30).
+  inflate the control graph (D30);
+- every file a step writes — list it with its stated location; a write with no
+  location or only a vague one ("a temp file", "scratch", bare `/tmp/x`) is D31.
 
 For **each helper**, answer the three questions in `composition-rules.md`
 (separate skill? same conversation? which execution model?) using the observed
@@ -285,19 +304,19 @@ Then check A for these defects. Each finding needs a label and a citation.
 | D23 | Command changes files in a read-only role | `commands`: a `mutating` command (not `negated`) that A tells the main session (or a read-only agent) to run, where the policy allows only read-only commands; worse when no hook catches it | Give it to the delegate; replace with a read-only check (e.g. `dart format --output=none --set-exit-if-changed`); note the hook gap for its owner |
 | D24 | Stop, condition or check that doesn't hold | Dry run: "ask / flag / wait / stop" with nothing that blocks; "if / when / only when / for any … it needs" with no branch; a must-hold rule that no step can fail on (a branch that only classifies, with no check of values); in a workflow copy, a stop written inside a prompt node with one way out, a stop option that merges back, a conditional step that always runs, or a "fix it" option that continues without a fix step and a re-check | A blocking question or end, with options for what happens next; an explicit condition (a branch in the copy); a real check with a failure path; "fix" options that do the fix and loop back to the check |
 | D25 | Self-contradiction or broken sample | A sample, template or table says something A's rules or branches contradict (a shared code sample hard-coding a value one branch must change, a sample using a style the table forbids), or a sample would not work as written (undefined names, APIs that don't exist) | Make the value a parameter or move it to the branch; one source per rule inside A; fix the sample so it is correct when copied |
-| D26 | Changes before approval | Dry run: a step changes the repo or has outside effects before the user's approval gate (e.g. downloads written into source folders) — stopping at the gate leaves unapproved changes | Stage in a gitignored scratch folder (the project's own, if it has one) and apply after approval, by whoever owns the change |
+| D26 | Changes before approval | Dry run: a step changes the repo or has outside effects before the user's approval gate (e.g. downloads written into source folders) — stopping at the gate leaves unapproved changes | Stage in `$RUN_DIR` (keep a location A already names, e.g. the project's `.figma_tmp/`) and apply after approval, by whoever owns the change |
 | D27 | Unbounded or blind loop | An automatic cycle (no user question in it) with no limit, or one that retries the same work for a failure that needs a different fix (e.g. a wrong plan retried as an implementation bug), or without an exit | State a limit (e.g. at most 2 automatic retries, counted in the hand-off file); split failure kinds — implementation → retry, plan/spec → back through revision and approval; after the limit, stop with a diagnostic report |
 | D28 | Control logic in prose | A decision branches on a count, limit, version or a delegate's result that only prompt text keeps; a prompt counts attempts, compares versions or decides a retry by itself; control is split between edges and prose; a route switch's `default` stands for a real route (e.g. "route is escalate"), so an unexpected route or a rejected event is treated as that route | Move control into run state (`references/stage-contracts.md` → Run state): prompts `record` events, decisions follow `route`. Every route switch has an explicit branch per expected route and `default` → a control-error stop. Platform fit on CC Workflow Studio: **needs a deterministic script** (`tl-route-run-state`) |
 | D29 | Executed step with no failure path | A node that executes something (skill in `execute` mode, `mcp`, `subAgent`, a delegation prompt) is followed by a plain step, so a failure has nowhere to go | Record the outcome (`record step-failed` / the delegate's status) and put a decision right after it with a failure branch — ideally to one shared failure handler (`handle-failure` / `escalate`) |
 | D30 | Content inflating the control graph | A straight run of 3+ prompt nodes (one way in, one way out) that carry content, not control | Merge them into one node, text word for word; keep the graph about control flow |
+| D31 | Temp files with no saving directory | A step writes temporary/intermediate files (report, draft, staged edit, run state, hand-off, downloaded data) but names no location or only a vague one ("a temp file", "scratch", bare `/tmp/x`) | Define one run folder `/tmp/<skill-name>/<repo-name>/<session-name>/`, add a short "Temp files" line near the top of the target skill showing how to build it, and point every temp write at it. A skill that already names a specific location (e.g. a project's gitignored `.figma_tmp/`) keeps it |
 
 If a choice is genuinely open, list the options with their trade-offs and what
 evidence would decide it.
 
 ## 6. Report and propose
 
-Write the report to `<scratch>/composition/<A>.md` (the session scratchpad or
-the project's gitignored scratch folder), show it, and wait for approval. The
+Write the report to `$RUN_DIR/<A>.md`, show it, and wait for approval. The
 approval question names that file and the set ("Apply set 1 from <path>?");
 "needs changes" asks what to change, updates the file and asks again. Sections,
 in this order:
@@ -313,7 +332,7 @@ in this order:
    | Set | Contents | Needs |
    |---|---|---|
    | 0. Baseline | Measured run of A as it is now | A real task from the user |
-   | 1. Text fixes | References, moved knowledge, explicit waits, config read from source | — |
+   | 1. Text fixes | References, moved knowledge, explicit waits, config read from source, D31 temp-file locations | — |
    | 2. Contracts & recovery | Raise contracts to the chosen level (L1 hand-off, or L2 records with fingerprints, invalidation, retry rules) | L1: nothing; L2: baseline |
    | 3. Tooling | Generators, scripts, CI/config that enforce rules | Owner approval for repo-wide changes |
    | 4. Isolation | Fork/agent/progressive splits | Measured justification from set 0 |
@@ -327,6 +346,15 @@ in this order:
    the baseline task after the change (same gates pass, no new tool errors,
    consumers still resolve, and the measured metric it targets moves the
    expected way).
+   D31 fixes go in set 1. That set's diff includes a Temp files line that
+   builds the run folder and points every temp write at it:
+
+   ```sh
+   RUN_DIR="/tmp/<skill-name>/$(basename "$(git rev-parse --show-toplevel 2>/dev/null || pwd)")/<session-id-token>"
+   mkdir -p "$RUN_DIR"
+   ```
+
+   In the diff, write `<session-id-token>` as `CLAUDE_SESSION_ID` wrapped in `${…}`; Claude Code fills it in when the target skill loads (it is not a shell variable, so don't add a `:-` fallback).
 
 Use AskUserQuestion only for real choices. The user may edit rows; apply their
 edits.
@@ -344,9 +372,9 @@ With `--check`, stop here.
 ## 7. Apply — one change set at a time
 
 - Apply only the approved set, as written in the report file the approval
-  named — re-read it; don't rebuild the set from chat. If the file is missing
-  or changed since the approval, ask again. Never combine a set with another
-  set, or with changes to this skill.
+  named — re-read `$RUN_DIR/<A>.md`; don't rebuild the set from chat. If the
+  file is missing or changed since the approval, ask again. Never combine a
+  set with another set, or with changes to this skill.
 - In a shared repo, make the change on a branch (or as an uncommitted diff the
   user reviews); warn that it affects everyone who pulls it. Do not commit or
   push unless asked.
@@ -360,7 +388,7 @@ With `--check`, stop here.
   uses it, ask before moving it to `~/.claude/skills/.trash/` (never delete);
   remove it from **Mine** in `wf-refactor-skill-names/ownership.md`.
 - **Control plane**: a D28/D29 fix uses run state through `tl-route-run-state`
-  (one state file per run, in the project's gitignored scratch folder); the copy's
+  (one state file per run, `$RUN_DIR/run.json` of the skill being fixed); the copy's
   decisions read its `route`, its prompts `record` events. Don't build a second,
   per-skill counter mechanism.
 - **Derived copies**: after the set is applied, regenerate each derived copy

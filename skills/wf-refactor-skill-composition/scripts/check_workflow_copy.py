@@ -32,6 +32,13 @@ Every finding is a heuristic pointing at a node to read; none is a verdict. Chec
   default_as_route          a switch on a run-state route whose default branch stands for a
                             real route (e.g. "route is escalate"): an unexpected route or a
                             rejected event would be treated as that route (D28)
+  temp_no_saving_dir        prompt/node text that writes/saves a file (file, temp,
+                            tmp, scratch, a named extension, "to disk", "save to")
+                            with no explicit path ($VAR/..., ~/..., any absolute
+                            path, or a relative path with a filename); a bare
+                            /tmp/<file> with no subfolder is still vague (D31).
+                            Matched per line/sentence; a negation applies only to
+                            its own sentence.
 A loop whose decision reads the route from a run-state script (`run_state.py`) is bounded
 by that state (its `escalate` exit), so it is not reported as unbounded.
 An executed skill whose `executionPrompt` selects the helper's own `--stage` mode is not
@@ -70,6 +77,39 @@ DELEGATION_RUN = re.compile(r"/runner:sub-agents\s+Run|^\s*Delegate with", re.I 
 EXECUTING = ("mcp", "subAgent", "subAgentFlow", "codex")
 ROUTE_TOKEN = re.compile(r"\b(write-spec|approve|execute|retry-execute|verify|revise-spec|handle-failure|escalate|done|stopped)\b")
 PATH = re.compile(r"[\w.-]*/[\w./<>-]+|\b[\w<>-]+\.(md|json|ya?ml|dart)\b")
+_WRITE_VERB = re.compile(r"\b(write|save|store|dump|put)\b", re.I)
+_FILE_WORD = (
+    r"\b(?:temp(?:orary)?(?:\s+file)?|tmp|scratch(?:pad)?(?:\s+folder)?|files?)\b"
+    r"|to\s+disk"
+    r"|\.[A-Za-z][A-Za-z0-9]{1,4}\b"
+)
+WRITE_TEMP = re.compile(
+    r"\b(write|save|store|dump|put)\b.{0,100}(?:" + _FILE_WORD + r")"
+    r"|"
+    r"(?:" + _FILE_WORD + r").{0,100}\b(write|save|store|dump|put)\b"
+    r"|"
+    r"\bsave\b.{0,80}\bto\b",
+    re.I)
+HAS_SAVING_DIR = re.compile(
+    r"\$[A-Za-z_][A-Za-z0-9_]*/\S+"
+    r"|~/\S+"
+    r"|(?<![:/\w])/(?!tmp/)[^\s]+"
+    r"|/tmp/[^/\s]+/"
+    r"|(?<![:/$\w])(?:\./)?[\w.-]+/[\w./-]*\.[A-Za-z0-9]+")
+VAGUE_TEMP = re.compile(
+    r"\ba temp(?:orary)? file\b|(?<!from )(?<!--)\bscratch(?:pad)?(?:\s+folder)?\b"
+    r"|/tmp/[A-Za-z0-9._-]+(?:\.[A-Za-z0-9]+)?(?![A-Za-z0-9._/-])",
+    re.I)
+NEGATED_WRITE = re.compile(r"\b(do not|don't|never)\b.{0,40}\b(write|save|store|dump|put)\b", re.I)
+
+
+def d31_units(text):
+    """Line/sentence units so D31 matches and negations do not cross a newline."""
+    for line in text.splitlines():
+        for part in re.split(r"(?<=[.!?])\s+|;\s*", line):
+            s = part.strip()
+            if s:
+                yield s
 
 
 def text_of(node):
@@ -309,6 +349,20 @@ def check(wf, root=None):
         seen.update(chain)
         if len(chain) >= 3:
             add("content_chain", chain[0], {"chain": chain})
+
+    # D31: temp/intermediate writes with no saving directory (per line/sentence)
+    for v, n in nodes.items():
+        if n["type"] in ("start", "end") or is_context(n):
+            continue
+        for s in d31_units(text_of(n)):
+            if NEGATED_WRITE.search(s):
+                continue
+            if HAS_SAVING_DIR.search(s):
+                continue
+            m = WRITE_TEMP.search(s) or (_WRITE_VERB.search(s) and VAGUE_TEMP.search(s))
+            if m:
+                add("temp_no_saving_dir", v, {"said": (m.group(0) if m else s)[:80]})
+                break
     return findings
 
 

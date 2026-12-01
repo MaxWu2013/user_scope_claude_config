@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("m", sys.argv[1] if len(sys.argv) > 1 else HERE.parent / "measure_skill_run.py")
+spec = importlib.util.spec_from_file_location("m", HERE.parent / "measure_skill_run.py")
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -60,6 +60,13 @@ checks = {
     "stages heuristic": [s["stage"] for s in o["stages_heuristic"]] == ["1", "2"] and o["stages_heuristic"][0]["requests"] == 2,
 }
 bad = [k for k, v in checks.items() if not v]
-print(json.dumps(o, indent=1, default=str) if bad else "")
-print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
-sys.exit(1 if bad else 0)
+
+
+def test_measure_skill_run():
+    assert not bad, bad
+
+
+if __name__ == "__main__":
+    print(json.dumps(o, indent=1, default=str) if bad else "")
+    print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
+    sys.exit(1 if bad else 0)

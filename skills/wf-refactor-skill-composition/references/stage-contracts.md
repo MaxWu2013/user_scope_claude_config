@@ -33,7 +33,9 @@ Notes:
 ## One record per stage (L2)
 
 Written by the orchestrator (not by the stage's sub-agent) at the end of the stage,
-to a run folder **outside the repo** (e.g. `<scratchpad or ~/.cache>/<skill>/<run-id>/stage-<n>.json`):
+to a run folder **outside the repo**. Default when the skill names none:
+`/tmp/<skill>/<repo>/<session>/stage-<n>.json`. A skill that already names a
+specific location (e.g. a project's `.figma_tmp/`) keeps it:
 
 ```json
 {
@@ -101,7 +103,9 @@ comes next: needed whenever A has a loop, a retry, an approval gate (especially 
 may be skipped), a delegate whose result decides the next step, or failure handling.
 
 Keep it in one file in the run folder, owned by a deterministic script — never in prompt
-text. Use `tl-route-run-state` (`~/.claude/skills/tl-route-run-state/scripts/run_state.py`):
+text. Default when the skill names none: `/tmp/<skill>/<repo>/<session>/run.json`
+(the same folder as the stage records). Use `tl-route-run-state`
+(`~/.claude/skills/tl-route-run-state/scripts/run_state.py`):
 
 | Field | Meaning |
 |---|---|

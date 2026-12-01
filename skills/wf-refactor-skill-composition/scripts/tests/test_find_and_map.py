@@ -119,5 +119,11 @@ with tempfile.TemporaryDirectory() as tmp:
     checks["prose/quote not commands"] = not any("spec" in c or "quote" in c for c in cmds)
     checks["absolute line numbers"] = cmds["dart format -l 120 lib/a.dart"]["line"] == 12
 
-print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
-sys.exit(0 if all(checks.values()) else 1)
+def test_find_and_map():
+    failed = [k for k, v in checks.items() if not v]
+    assert not failed, failed
+
+
+if __name__ == "__main__":
+    print("\n".join(f"{'PASS' if v else 'FAIL'} {k}" for k, v in checks.items()))
+    sys.exit(0 if all(checks.values()) else 1)
