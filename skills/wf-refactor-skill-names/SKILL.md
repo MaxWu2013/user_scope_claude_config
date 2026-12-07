@@ -116,6 +116,14 @@ Kebab-case. Its form depends on the type:
 - Give skills that do opposite jobs matching verbs (`wf-sync-…` / `wf-apply-…`).
 - Whole name: lowercase letters, digits and hyphens, at most 64 characters.
 
+### `-<platform>` (only for single-OS skills, last)
+
+The `~/.claude` repo is shared between macOS and Ubuntu, so skills must run on
+both by default. A skill that can only run on one OS (it needs `osascript`,
+`pbcopy`, `open -a`, `launchctl`, a macOS app, `systemctl`, `apt`, …) ends with
+`-mac` or `-linux`: `tl-run-dbgate-sql-mac`. No suffix means it runs on both.
+When auditing, flag a skill whose name and actual platform disagree.
+
 ## 1. Collect the skills
 
 Run the audit script (it only reads files):
@@ -226,12 +234,16 @@ For each approved row, in this order:
    the folder path too:
 
    ```bash
-   grep -rlF -e '/skills/old-name/' ~/Library/LaunchAgents <project>/scripts 2>/dev/null
+   job_dirs=()
+   [ -d "$HOME/Library/LaunchAgents" ] && job_dirs+=("$HOME/Library/LaunchAgents")
+   [ -d "$HOME/.config/systemd/user" ] && job_dirs+=("$HOME/.config/systemd/user")
+   grep -rlF -e '/skills/old-name/' "${job_dirs[@]}" <project>/scripts 2>/dev/null
    crontab -l 2>/dev/null | grep -F '/skills/old-name/'
    ```
 
    A hit is a job that would silently stop after the rename: tell the user,
-   update the path, and reload the job (`launchctl bootout` / `bootstrap`).
+   update the path, and reload the job (`launchctl bootout` / `bootstrap` on
+   macOS, `systemctl --user daemon-reload` on Linux).
 6. **Workflow copies.** If `<project>/.vscode/workflows/old-name.json` exists,
    regenerate it with `wf-convert-skills-to-workflows new-name` (ask the user
    to close that tab first), then move `old-name.json` to

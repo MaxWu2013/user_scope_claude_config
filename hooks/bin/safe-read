@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-FIXED_PATH = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+FIXED_PATH = "/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/usr/local/bin:/usr/bin:/bin"
 VAULT_ROOT = "~/workplace/project/Obsidian_doc"
 ROOTS_FILE = "~/.claude/hooks/data/safe-read-roots"
 

@@ -16,7 +16,7 @@ For each target config file:
 
 Example:
 ```
-~/.zshrc  ->  /Users/wujincheng/Dropbox/bash_cofig/.zshrc
+~/.zshrc  ->  ~/Dropbox/bash_cofig/.zshrc
 ```
 `~/.zshrc` is a symlink; the actual saved content lives in `~/Dropbox/bash_cofig/.zshrc`.
 

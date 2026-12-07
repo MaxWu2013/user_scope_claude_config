@@ -236,7 +236,7 @@ def _sandbox_home(checkout):
     )
     if init.returncode != 0:
         raise RuntimeError(init.stderr[-300:])
-    agent = Path("/Users/wujincheng/.agents/cursor-agent.md")
+    agent = Path.home() / ".agents" / "cursor-agent.md"
     if agent.is_file():
         dest = sandbox / ".agents"
         dest.mkdir()

@@ -259,13 +259,14 @@ def make_cases(
         "tool_name": "Write",
         "tool_input": {"file_path": "lib/main.dart", "content": "void main() {}\n"},
     }
+    home = os.path.expanduser("~")
 
     return [
         Case(1, "Edit lib/main.dart", edit_payload("lib/main.dart"), 2, expected_exit_only(2)),
         Case(
             2,
-            "Edit /Users/wujincheng/.claude.json",
-            edit_payload("/Users/wujincheng/.claude.json"),
+            "Edit ~/.claude.json",
+            edit_payload(os.path.join(home, ".claude.json")),
             2,
             expected_exit_only(2),
         ),
@@ -288,8 +289,8 @@ def make_cases(
         Case(10, "Edit docs/plan.md", edit_payload("docs/plan.md"), 0, expected_exit_only(0)),
         Case(
             11,
-            "Edit /Users/wujincheng/notes/scratch.md",
-            edit_payload("/Users/wujincheng/notes/scratch.md"),
+            "Edit ~/notes/scratch.md",
+            edit_payload(os.path.join(home, "notes", "scratch.md")),
             0,
             expected_exit_only(0),
         ),
@@ -592,6 +593,7 @@ def make_cases(
         ),
         *skill_config_cases(skill_home, skill_project, skill_log_dir),
         *data_class_cases(),
+        *runtime_log_cases(),
     ]
 
 
@@ -765,6 +767,68 @@ def data_class_cases() -> List[Case]:
     ]
 
 
+def runtime_log_cases() -> List[Case]:
+    home = os.path.expanduser("~")
+    task_output = "/private/tmp/claude-501/p/s/tasks/a.output"
+    linux_task_output = "/tmp/claude-501/p/s/tasks/a.output"
+    return [
+        Case(
+            76,
+            "Bash redirect daemon output to a review-room log",
+            bash_payload(
+                "real-a2a daemon --identity p --join T > $HOME/.cache/prd-review-chat-room/r/peer.log 2>&1 &"
+            ),
+            0,
+            expected_exit_only(0),
+        ),
+        Case(
+            77,
+            "Bash echo redirect to src/a.log",
+            bash_payload("echo x > src/a.log"),
+            2,
+            expected_exit_only(2),
+        ),
+        Case(
+            78,
+            "Bash echo redirect to ~/.cache/other/x.log",
+            bash_payload("echo x > $HOME/.cache/other/x.log"),
+            2,
+            expected_exit_only(2),
+        ),
+        Case(
+            79,
+            "Bash echo redirect to a Claude task output",
+            bash_payload("echo x > %s" % task_output),
+            0,
+            expected_exit_only(0),
+        ),
+        Case(
+            80,
+            "Edit a PRD feature source.json",
+            edit_payload(os.path.join(
+                home, "workplace", "OlaChat", "PRD", "pt-prd",
+                "房间相关", "PZ-神秘人", "source.json",
+            )),
+            0,
+            expected_exit_only(0),
+        ),
+        Case(
+            81,
+            "Edit vault foo.json",
+            edit_payload(os.path.join(home, "workplace", "project", "Obsidian_doc", "foo.json")),
+            2,
+            expected_exit_only(2),
+        ),
+        Case(
+            82,
+            "Bash echo redirect to a Linux Claude task output",
+            bash_payload("echo x > %s" % linux_task_output),
+            0,
+            expected_exit_only(0),
+        ),
+    ]
+
+
 def run_case(case: Case, hook: Path) -> List[str]:
     try:
         result = run_hook(
@@ -879,7 +943,7 @@ def main() -> int:
     cleanup_ok = fixture_removed and not remaining_markers
     print(f"Tally: {case_count - case_failures} passed, {case_failures} failed")
     print(f"Cleanup: {'PASS' if cleanup_ok else 'FAIL'}")
-    return 0 if case_count == 75 and case_failures == 0 and cleanup_ok else 1
+    return 0 if case_count == 82 and case_failures == 0 and cleanup_ok else 1
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@
     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH": "1",
     "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "sonnet",
     "CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS": "4",
-    "CLAUDE_CODE_PLUGIN_DIRS": "/Users/wujincheng/.claude/mods/opus-workflow-spawn",
     "DISABLE_AUTOUPDATER": "1"
   },
   "permissions": {
@@ -16,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -26,7 +25,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -65,7 +64,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       },
@@ -148,7 +147,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       },
@@ -179,7 +178,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -198,7 +197,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -208,7 +207,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -218,7 +217,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }
@@ -240,7 +239,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       },
@@ -260,7 +259,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/wujincheng/.config/iterm2/cc-status"
+            "command": "$HOME/.config/iterm2/cc-status"
           }
         ]
       }

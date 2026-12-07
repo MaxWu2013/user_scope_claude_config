@@ -28,6 +28,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -38,6 +39,11 @@ from urllib.parse import quote
 sys.dont_write_bytecode = True
 
 CCUSAGE_DEFAULT = "/opt/homebrew/bin/ccusage"
+CCUSAGE_CANDIDATES = (
+    "/opt/homebrew/bin/ccusage",
+    "/home/linuxbrew/.linuxbrew/bin/ccusage",
+    "/usr/local/bin/ccusage",
+)
 CCUSAGE_TIMEOUT_DEFAULT = 120.0
 ESTIMATED_COST_LABEL = "estimated (LiteLLM cache, scaled to ccusage total)"
 UUID_RE = re.compile(
@@ -814,6 +820,13 @@ def ccusage_binary(config=None) -> str:
     raw = cfg(config, "ccusage")
     if isinstance(raw, str) and raw:
         return raw
+    found = shutil.which("ccusage")
+    if found:
+        return found
+    npm_global = os.path.join(real_home(), ".npm-global", "bin", "ccusage")
+    for path in CCUSAGE_CANDIDATES + (npm_global,):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
     return CCUSAGE_DEFAULT
 
 

@@ -2296,6 +2296,7 @@ def case_29(suite, extra_dirs):
     host = room / "host.log"
     roster = room / "roster.tsv"
     task = "/private/tmp/claude-501/p/s/tasks/a.output"
+    linux_task = "/tmp/claude-501/p/s/tasks/a.output"
     bash_read = read_deny("reading files or full diffs through Bash")
     allowed = (
         f"tail -n 40 {peer}",
@@ -2303,6 +2304,7 @@ def case_29(suite, extra_dirs):
         f"tail -n +5 {host} | grep x",
         f"cat {roster}",
         f"tail {task}",
+        f"tail {linux_task}",
     )
     denied = (
         "tail -f ~/.ssh/config",

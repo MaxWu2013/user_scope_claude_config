@@ -38,11 +38,11 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-sync-slack-channels
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-prd-review-room
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-write-self-testing-guide
-- ~/.claude/skills/tl-run-dbgate-sql
+- ~/.claude/skills/tl-run-dbgate-sql-mac
 - ~/workplace/OlaChat/Partying_server_repos/.claude/skills/tl-list-multidev-deployments
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-post-contract-comment
-- /Users/wujincheng/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-figma-file
-- /Users/wujincheng/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-download-figma-images
+- ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-figma-file
+- ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-download-figma-images
 - ~/workplace/OlaChat/H5_repo/.claude/skills/wf-review-golden-baseline
 - ~/workplace/OlaChat/H5_repo/.claude/skills/wf-verify-h5-visual
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-log-daily-activity

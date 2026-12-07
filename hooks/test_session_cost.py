@@ -868,7 +868,8 @@ def test_env_has_no_effect(tally: Tally):
         tally.check(
             "old env vars do not change root, ccusage, timeout, or prices",
             MOD.projects_root(None) == expected_root
-            and MOD.ccusage_binary(None) == "/opt/homebrew/bin/ccusage"
+            and MOD.ccusage_binary(None) != str(stub)
+            and str(root) not in MOD.ccusage_binary(None)
             and MOD.ccusage_timeout(None) == 120.0
             and price_ok
             and str(root) not in (price or ""),

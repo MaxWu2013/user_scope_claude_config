@@ -1,6 +1,6 @@
 # Router v2
 
-Opus subagents are denied until a foreground `opus-judge` decides. Workflows may run under an Opus main session only when the process pins every workflow worker to Sonnet or Haiku and caps how many can run. User `settings.json` carries those env lines and the guard hooks. `hooks/data/opus-arbitration-settings-fragment.json` is the source of the entries. Rollback is in Activation and rollback.
+Opus subagents are denied until a foreground `opus-judge` decides. Workflows may run under an Opus main session only when the process pins every workflow worker to Sonnet or Haiku and caps how many can run. User `settings.json` carries the workflow env lines and the guard hooks. Each machine's `settings.local.json` carries `CLAUDE_CODE_PLUGIN_DIRS` (literal home path, because Claude Code does not expand `$HOME` in env values). `hooks/data/opus-arbitration-settings-fragment.json` is the source of the entries. Rollback is in Activation and rollback.
 
 ## Architecture
 
@@ -130,15 +130,15 @@ SubagentStop reads `agent_transcript_path` with the same parser, stores the mode
 
 ### Activation and rollback
 
-User `~/.claude/settings.json` `env` carries the three lines. **Project-level settings `env` was not applied to hooks or mod loading in a headless probe run**, so user-level `env` is required:
+User `~/.claude/settings.json` `env` carries the two workflow lines. Each machine's `settings.local.json` carries `CLAUDE_CODE_PLUGIN_DIRS` with a literal home path, because Claude Code does not expand `$HOME` in env values. **Project-level settings `env` was not applied to hooks or mod loading in a headless probe run**, so user-level `env` is required:
 
 ```
 CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=sonnet
 CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS=4
-CLAUDE_CODE_PLUGIN_DIRS=/Users/wujincheng/.claude/mods/opus-workflow-spawn
+CLAUDE_CODE_PLUGIN_DIRS=<home>/.claude/mods/opus-workflow-spawn
 ```
 
-The same file registers the guard. PreToolUse gains an entry with no matcher, `onFailure: block`, timeout 5, running `opus-workflow-guard.py`. SubagentStart and SubagentStop each gain an entry with `onFailure: continue`, timeout 5, running the same guard. The arbitration PostToolUse matcher is `Agent|SendMessage|Bash|Workflow`. The copy of these entries is `hooks/data/opus-arbitration-settings-fragment.json`.
+The last line belongs in `settings.local.json`, not in shared `settings.json`. `settings.json` registers the guard. PreToolUse gains an entry with no matcher, `onFailure: block`, timeout 5, running `opus-workflow-guard.py`. SubagentStart and SubagentStop each gain an entry with `onFailure: continue`, timeout 5, running the same guard. The arbitration PostToolUse matcher is `Agent|SendMessage|Bash|Workflow`. The copy of these entries is `hooks/data/opus-arbitration-settings-fragment.json`.
 
 Restore the settings file from the pre-activation copy:
 
@@ -340,7 +340,7 @@ opus-arbitration enable
 
 `disable` cancels pending judgments and unused grants. `enable` asks for the word `enable` on a terminal. Workflow rollback is the restore command in Activation and rollback. The ledger and the switch file stay.
 
-Load the spawn mod from user-level `CLAUDE_CODE_PLUGIN_DIRS`. The fragment's `env` block is the document form (`<home>` stands for the account home). The probe settings at `/tmp/router-v2-probe/.claude/settings.json` use the literal home path. In a headless `claude -p` run those project-level `env` lines were not applied to hooks or to mod loading.
+Load the spawn mod from user-level `CLAUDE_CODE_PLUGIN_DIRS` in each machine's `settings.local.json` (literal home path, because Claude Code does not expand `$HOME` in env values). The fragment's `env` block is the document form (`<home>` stands for the account home). The probe settings at `/tmp/router-v2-probe/.claude/settings.json` use the literal home path. In a headless `claude -p` run those project-level `env` lines were not applied to hooks or to mod loading.
 
 Workflow workers:
 

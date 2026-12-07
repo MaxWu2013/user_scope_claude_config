@@ -17,7 +17,7 @@ could match, or none does, list the candidates and ask before editing anything.
 ## 2. Find every definition file
 
 ```bash
-find ~ \( -name node_modules -o -name .Trash -o -path "$HOME/Library/Caches" \) -prune \
+find ~ \( -name node_modules -o -name .Trash -o -path "$HOME/Library/Caches" -o -path "$HOME/.cache" \) -prune \
   -o -name "cursor-agent.md" -print 2>/dev/null
 ```
 
@@ -40,7 +40,7 @@ repos. No approval → change nothing and end with the table.
 ## 4. Replace only the `model:` line — approved files only
 
 ```bash
-sed -i '' -E '2,/^---$/ s/^model: .*$/model: <exact-id>/' <file>
+sed -i.bak -E '2,/^---$/ s/^model: .*$/model: <exact-id>/' <file> && rm -f <file>.bak
 ```
 
 The `2,/^---$/` range limits the change to the frontmatter, so a body line starting

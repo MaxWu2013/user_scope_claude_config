@@ -7,6 +7,16 @@ Read that section before picking the name; project codes are in its projects.md.
 After creating the skill, add its path under "Mine" in that skill's ownership.md.
 Never rename skills made by others.
 
+## Skills must run on macOS and Ubuntu
+
+This repo is shared between macOS and Ubuntu. When creating or changing a
+skill, make it work on both: use `~`/`$HOME`/`Path.home()` instead of
+`/Users/...` or `/home/...`, find tools via PATH instead of `/opt/homebrew`,
+use `/tmp` or `$TMPDIR` instead of `/private/tmp`, and avoid BSD- or GNU-only
+flags (`sed -i ''`, `stat -f`, `date -j`). If a skill cannot run on both, add
+`-mac` or `-linux` to the end of its name (see "The naming convention") and
+say why in its SKILL.md.
+
 ## After creating a new skill
 
 When a new skill of mine has been created (by skill-creator, by copying, or by
