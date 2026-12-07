@@ -46,6 +46,9 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/workplace/OlaChat/H5_repo/.claude/skills/wf-review-golden-baseline
 - ~/workplace/OlaChat/H5_repo/.claude/skills/wf-verify-h5-visual
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-log-daily-activity
+- ~/.claude/skills/kn-android-cli
+- ~/.claude/skills/wf-download-youtube-music
+- ~/.claude/skills/wf-save-obsidian-note
 
 ## External
 
@@ -116,3 +119,10 @@ One absolute path or glob pattern per line, `~` allowed.
 - */.claude/skills/tailwind-best-practices
 - */.claude/skills/testing-best-practices
 - */.claude/skills/typescript-react-patterns
+- */.claude/skills/web-design-guidelines
+- ~/.claude/skills/agp-9-upgrade
+- ~/.claude/skills/edge-to-edge
+- ~/.claude/skills/migrate-xml-views-to-jetpack-compose
+- ~/.claude/skills/navigation-3
+- ~/.claude/skills/play-billing-library-version-upgrade
+- ~/.claude/skills/r8-analyzer
