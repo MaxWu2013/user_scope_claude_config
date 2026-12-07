@@ -38,7 +38,6 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-sync-slack-channels
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-prd-review-room
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-write-self-testing-guide
-- ~/.claude/skills/tl-run-dbgate-sql-mac
 - ~/workplace/OlaChat/Partying_server_repos/.claude/skills/tl-list-multidev-deployments
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-post-contract-comment
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-figma-file
@@ -120,9 +119,3 @@ One absolute path or glob pattern per line, `~` allowed.
 - */.claude/skills/testing-best-practices
 - */.claude/skills/typescript-react-patterns
 - */.claude/skills/web-design-guidelines
-- ~/.claude/skills/agp-9-upgrade
-- ~/.claude/skills/edge-to-edge
-- ~/.claude/skills/migrate-xml-views-to-jetpack-compose
-- ~/.claude/skills/navigation-3
-- ~/.claude/skills/play-billing-library-version-upgrade
-- ~/.claude/skills/r8-analyzer
