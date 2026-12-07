@@ -63,6 +63,7 @@ plugins/
 backup/
 backups/
 skills/.trash/
+skills/synced/
 /*.jsonl
 policy-limits.json*
 remote-settings.json*
