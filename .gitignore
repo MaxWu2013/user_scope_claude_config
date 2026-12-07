@@ -1,75 +1,76 @@
+# ---- OS junk (macOS + Linux) ----
 .DS_Store
-**/.DS_Store
-.last-cleanup
-.last-update-result.json
-.oauth_refresh.lock.owner.tmp.78ee31d6
+._*
+.AppleDouble
+.Spotlight-V100
+.Trashes
+.directory
+.Trash-*
+.nfs*
+.fuse_hidden*
 
-# Python bytecode / build artefacts
+# ---- Editors / temp ----
+*.swp
+*~
+*.tmp
+*.tmp.*
+*.bak
+*.bak-*
+
+# ---- Python / tooling caches ----
 __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
 .pytest_cache/
-tsc-cache
-
-# Local channel access lists
-channels/
-
-# no need plugins
-plugins/
-
-# Runtime state, caches, logs, and backups. Working copies stay on disk.
-projects/
-file-history/
-paste-cache/
-telemetry/
-shell-snapshots/
-sessions/
-logs/
-cache/
-ide/
-daemon/
-daemon.log
-history.jsonl
-stats-cache.json
-mcp-needs-auth-cache.json
-gh-pr-status-cache.json
-policy-limits.json*
-remote-settings.json*
-*.bak
-backup/
-backups/
-tasks/
-jobs/
-state/
-chrome
-
-# Generic runtime, log, cache, and secret patterns.
-# Exact names above stay. These cover the same kinds of files wherever they appear.
-# *.lock is omitted so a skill's yarn.lock / pubspec.lock stays visible (.oauth_refresh.lock* only).
-# /*.jsonl is repo-root only so .jsonl files inside skills/ and hooks/ stay tracked.
-*.log
-*.log.*
-*.pid
-*.sock
-*.tmp
-*.tmp.*
-*.swp
-*~
-.oauth_refresh.lock*
-.last-*
-*-cache.json
 .mypy_cache/
 .ruff_cache/
 .coverage
 htmlcov/
-/*.jsonl
-todos/
-statsig/
-session-env/
-feedback/
-debug/
-downloads/
+
+# ---- Secrets (Linux stores the Claude login in .credentials.json) ----
 .credentials.json
 *.key
 *.pem
+
+# ---- Machine-local Claude Code settings ----
+settings.local.json
+
+# ---- Claude Code runtime state (per machine, never shared) ----
+projects/
+sessions/
+session-env/
+shell-snapshots/
+file-history/
+paste-cache/
+todos/
+plans/
+tasks/
+jobs/
+state/
+statsig/
+telemetry/
+feedback/
+debug/
+downloads/
+logs/
+cache/
+ide/
+daemon/
+chrome/
+channels/
+plugins/
+backup/
+backups/
+skills/.trash/
+/*.jsonl
+policy-limits.json*
+remote-settings.json*
+*-cache.json
+.oauth_refresh.lock*
+.last-*
+*.log
+*.log.*
+*.pid
+*.sock
+# *.lock is deliberately not ignored, so yarn.lock / pubspec.lock in skills stay tracked.
