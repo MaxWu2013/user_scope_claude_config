@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -16,7 +18,7 @@ import urllib.parse
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 sys.dont_write_bytecode = True
 
-TESTTMP = "/tmp/wujincheng/20261116-143201-692536/testtmp"
+TESTTMP = "/tmp/wujincheng/20261118-171235-112196/testtmp"
 os.makedirs(TESTTMP, exist_ok=True)
 
 SCRIPT = os.path.join(
@@ -141,7 +143,7 @@ def build_repos(root: str, env: dict[str, str], files: dict[str, str]) -> tuple[
 def run_helper(vault: str, args: list[str]) -> tuple[int, dict, str]:
     assert_vault_allowed(vault)
     proc = subprocess.run(
-        [sys.executable, "-I", SCRIPT, "--vault", vault, *args],
+        [sys.executable, "-I", "-B", SCRIPT, "--vault", vault, *args],
         capture_output=True,
         text=True,
         env=make_env(),
@@ -670,6 +672,609 @@ class TestSanitizeAndGuard(unittest.TestCase):
             assert_vault_allowed("/")
         with self.assertRaises(AssertionError):
             run_helper(LIVE_VAULT, ["refresh"])
+
+
+INDEX_FIXTURE = """\
+**Updated:** 2026-07-07 · Full file listing (test)
+
+## 10_projects
+
+### plan/openclaw
+
+- [[10_projects/x/y z|Y Z]]: spaced target
+
+## 20_domains
+
+### engineering/tech
+
+- [[20_domains/engineering/tech/domain-note|Domain]]: domain note
+- [[x|x]]: y## Refactor Log (2026-07-07)
+"""
+
+OPENCLAW_README = """\
+---
+status: the map of this folder; update it when a note is added, moved or deleted
+---
+
+# openclaw
+
+## Notes
+
+| Note | Summary |
+| --- | --- |
+
+## Deleted
+
+| When | Notes | Where the text is |
+| --- | --- | --- |
+"""
+
+LINK_FORMS = (
+    "[[10_projects/x/y z|alias]]",
+    "[[y z]]",
+    "[[10_projects/x/y z#Heading]]",
+    "[t](../x/y%20z.md)",
+)
+
+
+def rules_fixture_files() -> dict[str, str]:
+    return {
+        "naming-rules.md": (
+            "# Naming rules\n\n"
+            "Folders are kebab-case. Notes are topic-slug.md or YYYY-MM-DD-topic-slug.md.\n"
+        ),
+        "INDEX.md": INDEX_FIXTURE,
+        "10_projects/plan/openclaw/README.md": OPENCLAW_README,
+        "10_projects/plan/openclaw/unindexed-note.md": "# Unindexed\n\nNot in the index.\n",
+        "10_projects/plan/links.md": "\n".join(LINK_FORMS) + "\n",
+        "10_projects/x/y z.md": "# Y Z\n\nTarget note.\n",
+        "20_domains/engineering/tech/domain-note.md": "# Domain\n\nA domain note.\n",
+        "50_archive/legacy/.gitkeep": "",
+        "50_archive/misc/.gitkeep": "",
+    }
+
+
+def tree_digest(vault: str) -> str:
+    digest = hashlib.sha256()
+    for rel, kind, payload in worktree_listing(vault):
+        digest.update(rel.encode())
+        digest.update(b"\0")
+        digest.update(kind.encode())
+        digest.update(b"\0")
+        if isinstance(payload, str):
+            digest.update(payload.encode())
+        else:
+            digest.update(payload)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+class VaultRulesCases(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.env = make_env()
+        cls.root = tempfile.mkdtemp(dir=TESTTMP)
+        cls.addClassCleanup(shutil.rmtree, cls.root, True)
+        cls.remote, cls.vault, cls.other = build_repos(cls.root, cls.env, rules_fixture_files())
+
+    def index_lines(self) -> list[str]:
+        with open(os.path.join(self.vault, "INDEX.md"), encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def test_01_rules_lists_sources_and_parses_index(self) -> None:
+        code, data, _raw = run_helper(self.vault, ["rules"])
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["rule_files"][0], {"rel": "naming-rules.md", "exists": True})
+        self.assertEqual(data["rule_files"][1], {"rel": "INDEX.md", "exists": True})
+        self.assertEqual(data["index"]["updated"], "2026-07-07")
+        self.assertEqual(
+            [(item["level"], item["title"], item["line"]) for item in data["index"]["sections"]],
+            [
+                (2, "10_projects", 3),
+                (3, "plan/openclaw", 5),
+                (2, "20_domains", 9),
+                (3, "engineering/tech", 11),
+            ],
+        )
+        self.assertEqual(data["index"]["entry_count"], 3)
+        self.assertFalse(data["index"]["has_refactor_log"])
+        self.assertFalse(any("Refactor Log" in item["title"] for item in data["index"]["sections"]))
+        self.assertTrue(data["refresh"]["ok"])
+
+    def test_02_plan_add_existing_section(self) -> None:
+        code, data, _raw = run_helper(
+            self.vault,
+            [
+                "plan-add",
+                "10_projects/plan/openclaw/new-note",
+                "--title",
+                "T",
+                "--description",
+                "D",
+            ],
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(
+            data["index_entry"],
+            "- [[10_projects/plan/openclaw/new-note|T]]: D",
+        )
+        section = data["index_section"]
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["title"], "plan/openclaw")
+        self.assertEqual(section["line"], 5)
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "exact")
+        self.assertNotIn("suggested_heading", section)
+        self.assertEqual(section["insert_after_line"], 7)
+        self.assertEqual(
+            self.index_lines()[6],
+            "- [[10_projects/x/y z|Y Z]]: spaced target",
+        )
+        self.assertEqual(
+            data["folder_maps"],
+            [{"rel": "10_projects/plan/openclaw/README.md", "has_deleted_table": True}],
+        )
+        self.assertEqual(data["naming"], {"ok": True, "problems": []})
+        self.assertFalse(data["already_indexed"])
+        self.assertEqual(data["updated_line"]["line"], 1)
+        self.assertEqual(data["updated_line"]["date"], datetime.date.today().isoformat())
+        self.assertFalse(os.path.exists(os.path.join(self.vault, "10_projects/plan/openclaw/new-note.md")))
+
+    def test_03_plan_add_uses_ancestor_heading(self) -> None:
+        code, data, _raw = run_helper(
+            self.vault, ["plan-add", "20_domains/engineering/tech/LLM/x"]
+        )
+        self.assertEqual(code, 0, data)
+        section = data["index_section"]
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "ancestor")
+        self.assertNotIn("suggested_heading", section)
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["title"], "engineering/tech")
+        self.assertEqual(section["line"], 11)
+        self.assertEqual(section["insert_after_line"], 14)
+        self.assertIn("[[x|x]]", self.index_lines()[13])
+
+    def test_04_plan_add_naming(self) -> None:
+        code, data, _raw = run_helper(
+            self.vault, ["plan-add", "10_projects/plan/openclaw/My Note"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertFalse(data["naming"]["ok"])
+        self.assertTrue(data["naming"]["problems"])
+        code, data, _raw = run_helper(
+            self.vault, ["plan-add", "10_projects/plan/openclaw/2026-11-18-topic.zh"]
+        )
+        self.assertEqual(code, 0, data)
+        self.assertTrue(data["naming"]["ok"])
+        self.assertEqual(data["naming"]["problems"], [])
+        self.assertEqual(data["rel"], "10_projects/plan/openclaw/2026-11-18-topic.zh.md")
+
+    def test_05_plan_remove_links_archive_and_commit(self) -> None:
+        code, data, _raw = run_helper(self.vault, ["plan-remove", "10_projects/x/y z.md"])
+        self.assertEqual(code, 0, data)
+        self.assertTrue(any("10_projects/x/y z" in item["text"] for item in data["index_lines"]))
+        blob = "\n".join(item["text"] for item in data["backlinks"])
+        for form in LINK_FORMS:
+            self.assertIn(form, blob)
+        self.assertEqual(data["archive_options"], ["legacy", "misc"])
+        logged = run_git(
+            self.vault,
+            ["log", "-1", "--format=%H", "--", "10_projects/x/y z.md"],
+            self.env,
+        ).stdout.strip()
+        self.assertEqual(data["last_commit"], logged)
+        self.assertEqual(data["last_commit"], head_of(self.vault, self.env))
+        self.assertTrue(data["last_commit"])
+        missing_code, missing, _raw = run_helper(self.vault, ["plan-remove", "10_projects/no-such-note"])
+        self.assertEqual(missing_code, 3, missing)
+        self.assertEqual(missing["status"], "missing")
+
+    def test_06_plan_move_exists_and_new_path(self) -> None:
+        code, data, _raw = run_helper(
+            self.vault,
+            [
+                "plan-move",
+                "10_projects/x/y z.md",
+                "20_domains/engineering/tech/domain-note",
+            ],
+        )
+        self.assertEqual(code, 3, data)
+        self.assertEqual(data["status"], "exists")
+        self.assertFalse(data["ok"])
+        self.assertTrue(os.path.isfile(os.path.join(self.vault, "20_domains/engineering/tech/domain-note.md")))
+
+        code, data, _raw = run_helper(
+            self.vault,
+            ["plan-move", "10_projects/x/y z", "20_domains/engineering/tech/moved-note"],
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["new_rel"], "20_domains/engineering/tech/moved-note.md")
+        self.assertEqual(
+            data["new_index_entry"],
+            "- [[20_domains/engineering/tech/moved-note|moved-note]]: TODO: one-line description",
+        )
+        self.assertEqual(data["new_index_section"]["title"], "engineering/tech")
+        self.assertEqual(data["new_index_section"]["level"], 3)
+        self.assertTrue(data["new_index_section"]["section_exists"])
+        self.assertEqual(data["new_index_section"]["match"], "exact")
+        self.assertTrue(data["naming"]["ok"])
+        blob = "\n".join(item["text"] for item in data["backlinks"])
+        for form in LINK_FORMS:
+            self.assertIn(form, blob)
+        self.assertFalse(
+            os.path.exists(os.path.join(self.vault, "20_domains/engineering/tech/moved-note.md"))
+        )
+
+        code, data, _raw = run_helper(
+            self.vault,
+            [
+                "plan-move",
+                "10_projects/plan/openclaw/unindexed-note.md",
+                "20_domains/engineering/tech/from-openclaw",
+            ],
+        )
+        self.assertEqual(code, 0, data)
+        self.assertEqual(
+            data["folder_maps"],
+            [{"rel": "10_projects/plan/openclaw/README.md", "has_deleted_table": True}],
+        )
+
+    def test_07_index_check_missing_and_dead(self) -> None:
+        code, data, _raw = run_helper(self.vault, ["index-check"])
+        self.assertEqual(code, 0, data)
+        rels = [item["rel"] for item in data["missing_from_index"]]
+        self.assertEqual(
+            rels,
+            [
+                "10_projects/plan/links.md",
+                "10_projects/plan/openclaw/README.md",
+                "10_projects/plan/openclaw/unindexed-note.md",
+            ],
+        )
+        self.assertEqual(data["missing_from_index_total"], 3)
+        self.assertEqual(data["dead_index_links_total"], 1)
+        self.assertEqual(data["dead_index_links"][0]["target"], "x")
+        self.assertIn("## Refactor Log", data["dead_index_links"][0]["text"])
+        self.assertNotIn("naming-rules.md", rels)
+        self.assertNotIn("10_projects/x/y z.md", rels)
+        self.assertNotIn("20_domains/engineering/tech/domain-note.md", rels)
+
+    def test_08_readonly_and_freshness_gate(self) -> None:
+        before = tree_digest(self.vault)
+        commands = [
+            ["rules"],
+            ["plan-add", "10_projects/plan/openclaw/new-note", "--title", "T", "--description", "D"],
+            ["plan-add", "20_domains/engineering/tech/LLM/x"],
+            ["plan-add", "10_projects/plan/openclaw/My Note"],
+            ["plan-remove", "10_projects/x/y z.md"],
+            ["plan-move", "10_projects/x/y z.md", "20_domains/engineering/tech/domain-note.md"],
+            ["plan-move", "10_projects/x/y z.md", "20_domains/engineering/tech/moved-note"],
+            ["index-check"],
+        ]
+        for args in commands:
+            code, data, _raw = run_helper(self.vault, args)
+            self.assertIn(code, (0, 3), data)
+            self.assertEqual(tree_digest(self.vault), before, args)
+
+        root = tempfile.mkdtemp(dir=TESTTMP)
+        self.addCleanup(shutil.rmtree, root, True)
+        _remote, vault, other = build_repos(
+            root,
+            self.env,
+            {"tracked.md": "base\n", "INDEX.md": "**Updated:** 2026-07-07\n"},
+        )
+        tracked = os.path.join(vault, "tracked.md")
+        with open(tracked, "wb") as handle:
+            handle.write(b"local-edit\n")
+        write_file(other, "remote.md", "remote\n")
+        commit(other, self.env, "remote edit")
+        push(other, self.env)
+        before_head = head_of(vault, self.env)
+        for args in (
+            ["rules"],
+            ["plan-add", "topic"],
+            ["plan-remove", "tracked.md"],
+            ["plan-move", "tracked.md", "moved.md"],
+            ["index-check"],
+        ):
+            code, data, _raw = run_helper(vault, args)
+            self.assertEqual(code, 2, (args, data))
+            self.assertEqual(data["status"], "stale_refused")
+            self.assertFalse(data["ok"])
+            self.assertEqual(data["refresh"]["status"], "dirty_behind")
+        self.assertEqual(head_of(vault, self.env), before_head)
+        with open(tracked, "rb") as handle:
+            self.assertEqual(handle.read(), b"local-edit\n")
+        self.assertFalse(os.path.exists(os.path.join(vault, "remote.md")))
+
+
+ANCESTOR_INDEX = """\
+**Updated:** 2026-07-07 · ancestor section fixture
+
+## 10_projects
+
+### claude-generated
+
+- [[10_projects/claude-generated/a|A]]: generated
+
+### plan
+
+- [[10_projects/plan/a|A]]: plan root
+- [[10_projects/plan/openclaw/b|B]]: openclaw
+- [[10_projects/plan/openclaw/working/c|C]]: working
+
+## 20_domains
+
+### engineering/tech
+
+- [[20_domains/engineering/tech/domain-note|Domain]]: domain
+
+### engineering/tech/LLM
+
+- [[20_domains/engineering/tech/LLM/existing|Existing]]: llm
+
+## 30_references
+
+### tools
+
+- [[30_references/languages/python/p|P]]: python
+
+## Refactor Log
+
+- archived a placeholder
+"""
+
+
+class AncestorHeadingCases(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.env = make_env()
+        cls.root = tempfile.mkdtemp(dir=TESTTMP)
+        cls.addClassCleanup(shutil.rmtree, cls.root, True)
+        cls.remote, cls.vault, cls.other = build_repos(
+            cls.root,
+            cls.env,
+            {
+                "naming-rules.md": "# Naming rules\n\nFolders are kebab-case.\n",
+                "INDEX.md": ANCESTOR_INDEX,
+            },
+        )
+
+    def index_lines(self) -> list[str]:
+        with open(os.path.join(self.vault, "INDEX.md"), encoding="utf-8") as handle:
+            return handle.read().splitlines()
+
+    def line_eq(self, text: str) -> int:
+        matches = [number for number, line in enumerate(self.index_lines(), 1) if line == text]
+        self.assertEqual(len(matches), 1, text)
+        return matches[0]
+
+    def entry_line(self, snippet: str) -> int:
+        matches = [
+            number
+            for number, line in enumerate(self.index_lines(), 1)
+            if line.startswith("- [[") and snippet in line
+        ]
+        self.assertEqual(len(matches), 1, snippet)
+        return matches[0]
+
+    def plan(self, rel: str) -> dict:
+        before = self.index_lines()
+        code, data, _raw = run_helper(self.vault, ["plan-add", rel])
+        self.assertEqual(code, 0, data)
+        self.assertEqual(self.index_lines(), before)
+        return data["index_section"]
+
+    def test_01_ancestor_plan_heading(self) -> None:
+        section = self.plan("10_projects/plan/openclaw/x")
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "ancestor")
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["title"], "plan")
+        self.assertEqual(section["line"], self.line_eq("### plan"))
+        self.assertEqual(section["insert_after_line"], self.entry_line("openclaw/working/c"))
+        self.assertNotIn("suggested_heading", section)
+
+        folded = self.plan("10_projects/PLAN/OpenClaw/x")
+        self.assertEqual(folded["match"], "ancestor")
+        self.assertEqual(folded["title"], "plan")
+        self.assertEqual(folded["insert_after_line"], section["insert_after_line"])
+
+    def test_02_exact_deepest_heading_wins(self) -> None:
+        section = self.plan("20_domains/engineering/tech/LLM/y")
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "exact")
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["title"], "engineering/tech/LLM")
+        self.assertEqual(section["line"], self.line_eq("### engineering/tech/LLM"))
+        self.assertEqual(
+            section["insert_after_line"],
+            self.entry_line("engineering/tech/LLM/existing"),
+        )
+        self.assertNotIn("suggested_heading", section)
+
+    def test_03_missing_subheading_appends_to_top(self) -> None:
+        section = self.plan("10_projects/newfolder/z")
+        self.assertFalse(section["section_exists"])
+        self.assertEqual(section["match"], "none")
+        self.assertEqual(section["suggested_heading"], "### newfolder")
+        self.assertEqual(section["level"], 2)
+        self.assertEqual(section["title"], "10_projects")
+        self.assertEqual(section["line"], self.line_eq("## 10_projects"))
+        projects = self.line_eq("## 10_projects")
+        domains = self.line_eq("## 20_domains")
+        last = max(
+            number
+            for number, line in enumerate(self.index_lines(), 1)
+            if projects < number < domains and line.startswith("- [[")
+        )
+        self.assertEqual(section["insert_after_line"], last)
+        self.assertEqual(last, self.entry_line("openclaw/working/c"))
+
+    def test_04_note_directly_under_top(self) -> None:
+        section = self.plan("10_projects/top-note")
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "top")
+        self.assertEqual(section["level"], 2)
+        self.assertEqual(section["title"], "10_projects")
+        self.assertEqual(section["line"], self.line_eq("## 10_projects"))
+        self.assertEqual(section["insert_after_line"], self.line_eq("## 10_projects"))
+        self.assertNotIn("suggested_heading", section)
+
+    def test_05_siblings_reuse_heading(self) -> None:
+        section = self.plan("30_references/languages/python/q")
+        self.assertTrue(section["section_exists"])
+        self.assertEqual(section["match"], "by_siblings")
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["title"], "tools")
+        self.assertEqual(section["line"], self.line_eq("### tools"))
+        self.assertEqual(section["insert_after_line"], self.entry_line("languages/python/p"))
+        self.assertNotIn("suggested_heading", section)
+
+    def test_06_missing_top_inserts_before_refactor_log(self) -> None:
+        section = self.plan("60_new/n")
+        self.assertFalse(section["section_exists"])
+        self.assertEqual(section["match"], "none")
+        self.assertEqual(section["suggested_heading"], "## 60_new")
+        self.assertIsNone(section["level"])
+        self.assertIsNone(section["title"])
+        self.assertIsNone(section["line"])
+        self.assertEqual(section["insert_after_line"], self.line_eq("## Refactor Log") - 1)
+
+
+class SectionSelectionUnit(unittest.TestCase):
+    def section(self, text: str, rel: str) -> dict:
+        module = load_helper()
+        return module.plan_section(module.parse_index(text), rel)
+
+    def test_ancestor_beats_deeper_entries_in_another_heading(self) -> None:
+        text = """\
+## 10_projects
+
+### plan
+
+- [[10_projects/other/a|A]]: other
+
+### tools
+
+- [[10_projects/plan/openclaw/b|B]]: nested
+"""
+        section = self.section(text, "10_projects/plan/openclaw/x.md")
+        self.assertEqual(section["match"], "ancestor")
+        self.assertEqual(section["title"], "plan")
+        self.assertEqual(section["insert_after_line"], 5)
+
+    def test_empty_ancestor_inserts_on_the_heading(self) -> None:
+        text = """\
+## 10_projects
+
+### plan
+
+### other
+
+- [[10_projects/other/a|A]]: other
+"""
+        section = self.section(text, "10_projects/plan/openclaw/x.md")
+        self.assertEqual(section["match"], "ancestor")
+        self.assertEqual(section["title"], "plan")
+        self.assertEqual(section["insert_after_line"], section["line"])
+
+    def test_sibling_majority_descendant_and_direct_h2(self) -> None:
+        majority = """\
+## 30_references
+
+### tools
+
+- [[30_references/languages/python/p|P]]: p
+
+### other
+
+- [[30_references/languages/python/a|A]]: a
+- [[30_references/languages/python/pkg/b|B]]: deeper
+"""
+        section = self.section(majority, "30_references/languages/python/q.md")
+        self.assertEqual(section["match"], "by_siblings")
+        self.assertEqual(section["title"], "other")
+        self.assertEqual(section["level"], 3)
+        self.assertEqual(section["insert_after_line"], 10)
+
+        direct = """\
+## 30_references
+
+- [[30_references/languages/python/p|P]]: p
+
+### tools
+
+- [[30_references/languages/go/g|G]]: go
+"""
+        section = self.section(direct, "30_references/languages/python/q.md")
+        self.assertEqual(section["match"], "by_siblings")
+        self.assertEqual(section["level"], 2)
+        self.assertEqual(section["title"], "30_references")
+        self.assertEqual(section["insert_after_line"], 3)
+
+        parent_only = """\
+## 30_references
+
+### tools
+
+- [[30_references/languages/p|P]]: parent folder
+"""
+        section = self.section(parent_only, "30_references/languages/python/q.md")
+        self.assertEqual(section["match"], "none")
+        self.assertFalse(section["section_exists"])
+        self.assertEqual(section["suggested_heading"], "### languages/python")
+        self.assertEqual(section["title"], "30_references")
+        self.assertEqual(section["insert_after_line"], 5)
+
+    def test_casefold_nfc_and_longer_heading_in_either_order(self) -> None:
+        module = load_helper()
+        earlier = """\
+## 20_domains
+
+### Engineering/Tech/LLM
+
+- [[20_domains/engineering/tech/LLM/e|E]]: e
+
+### engineering/tech
+
+- [[20_domains/engineering/tech/d|D]]: d
+"""
+        section = self.section(earlier, "20_domains/engineering/tech/llm/y.md")
+        self.assertEqual(section["match"], "exact")
+        self.assertEqual(section["title"], "Engineering/Tech/LLM")
+
+        nfd = unicodedata.normalize("NFD", "caf\u00e9")
+        nfc_name = unicodedata.normalize("NFC", "caf\u00e9")
+        text = f"## 10_projects\n\n### {nfd}/nested\n\n- [[{nfd}/nested/a|A]]: a\n"
+        info = module.parse_index(text)
+        section = module.plan_section(info, f"10_projects/{nfc_name}/nested/deeper/note.md")
+        self.assertEqual(section["match"], "ancestor")
+        self.assertEqual(section["title"], f"{nfd}/nested")
+
+    def test_missing_top_uses_level2_refactor_log_or_last_line(self) -> None:
+        module = load_helper()
+        dated = "## Keep\n\n## Refactor Log (2026-07-07)\n\n- done\n"
+        info = module.parse_index(dated)
+        section = module.plan_section(info, "60_new/deeper/n.md")
+        refactor = next(item["line"] for item in info["sections"] if item["level"] == 2 and item["line"] > 1)
+        self.assertEqual(section["suggested_heading"], "## 60_new")
+        self.assertEqual(section["match"], "none")
+        self.assertFalse(section["section_exists"])
+        self.assertEqual(section["insert_after_line"], refactor - 1)
+
+        no_log = "## 10_projects\n\n- [[10_projects/a|A]]: a\n"
+        info = module.parse_index(no_log)
+        section = module.plan_section(info, "60_new/n.md")
+        self.assertEqual(section["insert_after_line"], info["line_count"])
+        self.assertEqual(section["suggested_heading"], "## 60_new")
+
+        nested_log = "## 10_projects\n\n### Refactor Log\n\n- [[10_projects/a|A]]: a\n"
+        info = module.parse_index(nested_log)
+        section = module.plan_section(info, "60_new/n.md")
+        self.assertEqual(section["insert_after_line"], info["line_count"])
 
 
 if __name__ == "__main__":

@@ -138,6 +138,19 @@ def classify_cases(paths_mod):
         (os.path.join(tank, "..", "x", "source.json"), "code"),
         (other, "code"),
         (os.path.join(home, "workplace", "OlaChat", "InfoTank", "notes.json"), "code"),
+        (os.path.join(
+            home, "workplace", "OlaChat", "PRD", "pt-prd",
+            "房间相关", "PZ-神秘人", "source.json",
+        ), "vault_structured"),
+        (os.path.join(home, "workplace", "OlaChat", "PRD", "pt-prd", "source.json"), "code"),
+        (os.path.join(
+            home, "workplace", "OlaChat", "PRD", "pt-prd",
+            "房间相关", "PZ-神秘人", "foo.json",
+        ), "code"),
+        (os.path.join(
+            home, "workplace", "project", "Obsidian_doc", "notes", "feature", "source.json",
+        ), "vault_structured"),
+        (os.path.join(home, "workplace", "project", "Obsidian_doc", "foo.json"), "code"),
     ]
 
 
