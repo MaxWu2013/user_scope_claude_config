@@ -757,11 +757,13 @@ def _paths_env(proj, tmp_root, helper=None):
         "CURSOR_RUN_TMP_ROOT",
         "OBSIDIAN_VAULT",
         "CURSOR_RUN_VAULT_HELPER",
+        "ROUTER_ORIGIN_PROJECT_DIR",
     )
     old = {key: os.environ.get(key) for key in keys}
     os.environ["CLAUDE_PROJECT_DIR"] = str(proj)
     os.environ["CURSOR_RUN_TMP_ROOT"] = str(tmp_root)
     os.environ.pop("OBSIDIAN_VAULT", None)
+    os.environ.pop("ROUTER_ORIGIN_PROJECT_DIR", None)
     _paths._SKILL_VAULT_ROOT_CACHE.clear()
     if helper is not None:
         os.environ["CURSOR_RUN_VAULT_HELPER"] = str(helper)
@@ -1172,6 +1174,66 @@ def test_t12(suite: Suite):
                 and saved.get("spec") == spec_rel
                 and "vault" not in saved,
                 _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+        finally:
+            _paths_env_restore(old)
+    finally:
+        _rm(root)
+
+
+def test_t20(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t20-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, helper = _impl_world(root)
+        extra = _helper_extra(helper)
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **extra,
+        )
+        spec = completed.stdout.strip()
+        run_json_path = tmp_root / proj.name / _vault_ts(spec) / "run.json"
+        old = _paths_env(vault, tmp_root, helper)
+        try:
+            os.environ["ROUTER_ORIGIN_PROJECT_DIR"] = str(proj)
+            suite.check(
+                "T20",
+                "is_spec True when CLAUDE_PROJECT_DIR is vault and origin is repo",
+                completed.returncode == 0 and _paths.is_spec(spec, str(vault)) is True,
+                f"new={completed.returncode} is_spec={_paths.is_spec(spec, str(vault))} "
+                f"stdout={completed.stdout!r}",
+            )
+
+            os.environ.pop("ROUTER_ORIGIN_PROJECT_DIR", None)
+            suite.check(
+                "T20",
+                "is_spec False without ROUTER_ORIGIN_PROJECT_DIR",
+                _paths.is_spec(spec, str(vault)) is False,
+                f"is_spec={_paths.is_spec(spec, str(vault))}",
+            )
+
+            os.environ["ROUTER_ORIGIN_PROJECT_DIR"] = str(proj)
+            saved = json.loads(run_json_path.read_text(encoding="utf-8"))
+            original_project = saved.get("project")
+            original_spec = saved.get("spec")
+            saved["project"] = str(vault)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T20",
+                "is_spec False when origin is set but run.json project does not match",
+                _paths.is_spec(spec, str(vault)) is False,
+                f"is_spec={_paths.is_spec(spec, str(vault))} project={saved.get('project')!r}",
+            )
+
+            saved["project"] = original_project
+            saved["spec"] = original_spec + ".x" if isinstance(original_spec, str) else "nope.md"
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T20",
+                "is_spec False when origin is set but run.json spec does not match",
+                _paths.is_spec(spec, str(vault)) is False,
+                f"is_spec={_paths.is_spec(spec, str(vault))} spec={saved.get('spec')!r}",
             )
         finally:
             _paths_env_restore(old)
@@ -1597,6 +1659,7 @@ def main() -> int:
     test_t10(suite)
     test_t11(suite)
     test_t12(suite)
+    test_t20(suite)
     test_t13(suite)
     test_t14(suite)
     test_t15(suite)

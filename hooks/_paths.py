@@ -431,6 +431,13 @@ def project_dir():
     return os.path.realpath(os.getcwd())
 
 
+def origin_project_dir():
+    raw = os.environ.get("ROUTER_ORIGIN_PROJECT_DIR")
+    if raw:
+        return os.path.realpath(raw)
+    return None
+
+
 _ROUTING_MODES = ("strict", "task-aware")
 
 
@@ -772,32 +779,8 @@ def _same_rel(stored, expected):
     return os.path.normpath(stored) == os.path.normpath(expected)
 
 
-def _accept_vault_spec(path, proj, *, require_file=True):
-    """None when path is a vault run spec. Otherwise a short error string."""
-    parsed = _vault_path_parts(path)
-    if parsed is None:
-        return "spec is outside the vault"
-    if parsed is False:
-        return "spec path is not a vault run spec"
-    given, feature, plan, ts, _task = parsed
-    root = skill_vault_root()
-    if root is None:
-        return "vault root is not available"
-    try:
-        if os.path.realpath(given) != os.path.realpath(root):
-            return "spec is outside the vault"
-    except OSError:
-        return "spec path is not valid"
-    try:
-        resolved = os.path.realpath(given)
-    except OSError:
-        return "spec path is not valid"
-    norm = os.path.normpath(path)
-    rel = _rel_under(norm, given)
-    if rel is None:
-        return "spec is outside the vault"
-    expected = os.path.normpath(os.path.join(resolved, rel))
-    parts = rel.split(os.sep)
+def _accept_vault_spec_for(proj, *, require_file, given, resolved, feature, plan, ts, norm, rel, expected, parts):
+    """None when path is a vault run spec for proj. Otherwise a short error string."""
     run_json = os.path.join(
         tmp_roots()[1], os.path.basename(os.path.normpath(proj)), ts, "run.json"
     )
@@ -876,6 +859,58 @@ def _accept_vault_spec(path, proj, *, require_file=True):
     if not _same_rel(stored_spec, rel):
         return "run.json spec does not match"
     return None
+
+
+def _accept_vault_spec(path, proj, *, require_file=True):
+    """None when path is a vault run spec. Otherwise a short error string."""
+    parsed = _vault_path_parts(path)
+    if parsed is None:
+        return "spec is outside the vault"
+    if parsed is False:
+        return "spec path is not a vault run spec"
+    given, feature, plan, ts, _task = parsed
+    root = skill_vault_root()
+    if root is None:
+        return "vault root is not available"
+    try:
+        if os.path.realpath(given) != os.path.realpath(root):
+            return "spec is outside the vault"
+    except OSError:
+        return "spec path is not valid"
+    try:
+        resolved = os.path.realpath(given)
+    except OSError:
+        return "spec path is not valid"
+    norm = os.path.normpath(path)
+    rel = _rel_under(norm, given)
+    if rel is None:
+        return "spec is outside the vault"
+    expected = os.path.normpath(os.path.join(resolved, rel))
+    parts = rel.split(os.sep)
+    candidates = [proj]
+    origin = origin_project_dir()
+    if origin is not None and origin != proj:
+        candidates.append(origin)
+    first_err = None
+    for candidate in candidates:
+        err = _accept_vault_spec_for(
+            candidate,
+            require_file=require_file,
+            given=given,
+            resolved=resolved,
+            feature=feature,
+            plan=plan,
+            ts=ts,
+            norm=norm,
+            rel=rel,
+            expected=expected,
+            parts=parts,
+        )
+        if err is None:
+            return None
+        if first_err is None:
+            first_err = err
+    return first_err
 
 
 def run_layout(spec, proj):
@@ -1173,6 +1208,7 @@ __all__ = [
     "strip_heredoc_bodies",
     "extract_paths_from_command",
     "project_dir",
+    "origin_project_dir",
     "routing_mode_path",
     "resolve_routing_mode",
     "routing_reads_path",

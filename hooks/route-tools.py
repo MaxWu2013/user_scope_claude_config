@@ -1773,6 +1773,7 @@ def _scope_decision(data, paths):
     if matched is None:
         return "local"
     _absolutize_tool_input(ti, project)
+    os.environ.setdefault("ROUTER_ORIGIN_PROJECT_DIR", project)
     os.environ["CLAUDE_PROJECT_DIR"] = matched
     return "decide"
 

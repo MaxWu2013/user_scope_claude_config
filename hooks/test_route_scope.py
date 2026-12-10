@@ -120,6 +120,7 @@ class Suite:
             "CURSOR_RUN_PATH",
             "CURSOR_AGENT",
             "SUB_AGENTS_DIR",
+            "ROUTER_ORIGIN_PROJECT_DIR",
         ):
             env.pop(key, None)
         env["HOME"] = str(self.home)
@@ -866,6 +867,92 @@ def routing_reads_cases(suite, home, other, tree, log_root, read_main, bash_read
     )
 
 
+def _write_vault_helper(path, vault):
+    path.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "if cmd == 'root':\n"
+        "    print(json.dumps({'status': 'ok', 'vault': %r}))\n"
+        "    raise SystemExit(0)\n"
+        "raise SystemExit(99)\n" % str(vault),
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def vault_origin_spec_cases(suite, home, other, tree):
+    """Main-session Write of a vault spec is allowed after pilot retargeting."""
+    vault = tree["vault"]
+    feature = "my-feature"
+    plan = "my-plan"
+    ts = "20261210-162934-426274"
+    task = "task"
+    impl_dir = vault / "SharedPlan" / "ImplementPlan" / feature
+    specs = impl_dir / plan / "specs"
+    specs.mkdir(parents=True)
+    impl = impl_dir / f"{plan}.impl.md"
+    impl.write_text("# impl\n", encoding="utf-8")
+    spec = specs / f"{ts}-{task}.md"
+    for path in (
+        vault / "SharedPlan",
+        vault / "SharedPlan" / "ImplementPlan",
+        impl_dir,
+        impl_dir / plan,
+        specs,
+    ):
+        os.chmod(path, 0o755)
+    tmp_root = Path(os.path.realpath(tempfile.mkdtemp(prefix="route-scope-origin-", dir=str(home))))
+    run_dir = tmp_root / other.name / ts
+    run_dir.mkdir(parents=True, mode=0o700)
+    os.chmod(tmp_root / other.name, 0o700)
+    os.chmod(run_dir, 0o700)
+    spec_rel = f"SharedPlan/ImplementPlan/{feature}/{plan}/specs/{ts}-{task}.md"
+    impl_rel = f"SharedPlan/ImplementPlan/{feature}/{plan}.impl.md"
+    (run_dir / "run.json").write_text(
+        json.dumps({
+            "project": str(other),
+            "feature": feature,
+            "plan": plan,
+            "impl": impl_rel,
+            "spec": spec_rel,
+            "task": task,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(run_dir / "run.json", 0o600)
+    helper = _write_vault_helper(home / "vault-helper.py", vault)
+    spec_env = {
+        "CLAUDE_PROJECT_DIR": str(other),
+        "CURSOR_RUN_TMP_ROOT": str(tmp_root),
+        "CURSOR_RUN_VAULT_HELPER": str(helper),
+    }
+    suite.expect(
+        "9",
+        "pilots orch Write vault spec -> silent",
+        orchestrator("Write", {"file_path": str(spec)}),
+        "silent",
+        env_extra=spec_env,
+    )
+    suite.expect(
+        "9",
+        "pilots file-writer Write vault spec -> deny",
+        writer("Write", {"file_path": str(spec)}),
+        "deny",
+        STATE_DENY,
+        env_extra=spec_env,
+    )
+    suite.expect(
+        "9",
+        "pilots orch Write vault note -> deny",
+        orchestrator("Write", {"file_path": str(tree["note"])}),
+        "deny",
+        ORCH_DOC_DENY,
+        env_extra=spec_env,
+    )
+
+
 def main():
     home = Path(os.path.realpath(tempfile.mkdtemp(prefix="route-scope-home-")))
     log_root = Path(os.path.realpath(tempfile.mkdtemp(prefix="route-scope-log-")))
@@ -1148,6 +1235,7 @@ def main():
         )
         all_writes_cases(suite, home, other, tree, log_root, read_main, bash_read)
         routing_reads_cases(suite, home, other, tree, log_root, read_main, bash_read)
+        vault_origin_spec_cases(suite, home, other, tree)
         suite.check(
             "3",
             "live routing log untouched",
