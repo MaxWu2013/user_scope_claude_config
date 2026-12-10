@@ -35,7 +35,7 @@ def _emit(event_name, text):
 
 def _event_name(payload):
     name = payload.get("hook_event_name") if isinstance(payload, dict) else None
-    if name in ("PostToolUse", "PostToolUseFailure"):
+    if name in ("PostToolUse", "PostToolUseFailure", "SubagentStop"):
         return name
     return "PostToolUse"
 
@@ -113,6 +113,14 @@ def _decision_text(result, payload=None):
     if not isinstance(result, dict) or result.get("uncorrelated"):
         return ""
     request_id = result.get("request_id") or ""
+    if result.get("backgrounded"):
+        if not request_id:
+            return ""
+        return (
+            "ARBITRATION_PENDING request_id=%s. The judge is running in background. "
+            "Wait for its completion notification. Do not use Opus and do not report an outcome until then."
+            % request_id
+        )
     if result.get("failed_closed") or result.get("decision") is None and result.get("reason"):
         reason = result.get("reason") or "FAILED_CLOSED"
         if not request_id:
@@ -367,6 +375,11 @@ def _agent_other(payload, event_name):
 
 
 def _handle(payload):
+    if payload.get("hook_event_name") == "SubagentStop":
+        # Ordinary stops skip ingest: no policy load, no ledger.
+        if payload.get("agent_type") != "opus-judge":
+            return 0
+        return _emit("SubagentStop", _decision_text(arb.ingest_background_judge(payload), payload))
     tool = payload.get("tool_name")
     if not isinstance(tool, str):
         return 0
@@ -389,6 +402,12 @@ def _handle(payload):
         except Exception:
             _crash(payload)
         return 0
+    if tool == "SubagentHandback":
+        # Ordinary agents: cheap no-op. A background opus-judge's decision is
+        # ingested here so SubagentStop is not racing a late-flushed transcript.
+        if payload.get("agent_type") != "opus-judge":
+            return 0
+        return _emit(event_name, _decision_text(arb.ingest_handback_decision(payload), payload))
     if tool != "Agent":
         return 0
     if event_name == "PostToolUseFailure":

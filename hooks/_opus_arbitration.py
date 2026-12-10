@@ -117,6 +117,10 @@ _NEXT = {
     "ESCALATE": "Re-issue the approved Opus call once. The grant is single-use.",
 }
 _JUDGE_STUCK_SECONDS = 120
+JUDGE_BACKGROUND_TIMEOUT_S = 600
+_HANDBACK_RETRY_ATTEMPTS = 4
+_HANDBACK_RETRY_SLEEP_S = 0.25
+_DEFAULT_JUDGE_AGENT_TYPE = "opus-judge"
 WORKER_NO_DELEGATION = (
     "WORKFLOW_WORKER_NO_DELEGATION; report NEEDS_JUDGMENT in your status footer instead, "
     "and the main session will arbitrate. When a checkpoint shows the plan is wrong, "
@@ -1014,10 +1018,26 @@ def _sweep(conn, now):
     running_ttl = 900
     if policy:
         running_ttl = effective_limits(policy)["judge_running_ttl_seconds"]
+    # Background judges store judge_agent_id while still JUDGE_RUNNING
+    # (async_launched). Foreground judges keep that column empty until
+    # the completing ingest, which leaves JUDGE_RUNNING in the same
+    # transaction. 600s -> judge_incomplete; 900s -> judge_timeout.
+    bg_cutoff = now - JUDGE_BACKGROUND_TIMEOUT_S
+    stuck_bg = conn.execute(
+        """SELECT request_id FROM requests
+           WHERE state='JUDGE_RUNNING'
+             AND IFNULL(judge_agent_id,'') != ''
+             AND COALESCE(updated, created, 0) < ?""",
+        (bg_cutoff,),
+    ).fetchall()
+    for row in stuck_bg:
+        _fail_closed(conn, row["request_id"], "judge_incomplete")
     cutoff = now - running_ttl
     stuck = conn.execute(
         """SELECT request_id FROM requests
-           WHERE state='JUDGE_RUNNING' AND COALESCE(updated, created, 0) < ?""",
+           WHERE state='JUDGE_RUNNING'
+             AND IFNULL(judge_agent_id,'') = ''
+             AND COALESCE(updated, created, 0) < ?""",
         (cutoff,),
     ).fetchall()
     for row in stuck:
@@ -1871,6 +1891,254 @@ def _decision_fields(decision, request):
     }
 
 
+def _apply_parsed_decision(conn, request, decision, policy):
+    """CONTINUE/RETRY/STOP/ESCALATE after the JSON already parsed and matched."""
+    chosen = decision["decision"]
+    fields = _decision_fields(decision, request)
+    if chosen in ("CONTINUE", "RETRY", "STOP"):
+        _transition(conn, request["request_id"], "JUDGED_" + chosen, decision=chosen)
+        _event(conn, "judge_decided", request_id=request["request_id"], extra={"decision": chosen})
+        return _result(chosen, **fields)
+    if not _worker_quota_ok(conn, policy, request.get("session_id") or "", request.get("task_id") or ""):
+        _transition(conn, request["request_id"], "JUDGED_STOP", decision="QUOTA_EXHAUSTED")
+        _event(conn, "quota_exhausted", request_id=request["request_id"], extra={"reason": "QUOTA_EXHAUSTED"})
+        fields["rationale"] = decision.get("rationale") or ""
+        return _result("STOP", reason="QUOTA_EXHAUSTED", **fields)
+    worker, _digest = _issue_grant(conn, request, decision, policy)
+    _event(conn, "judge_decided", request_id=request["request_id"], extra={"decision": "ESCALATE"})
+    ttl = effective_limits(policy)["grant_ttl_seconds"]
+    pending = bool(request.get("pending_digest"))
+    if pending:
+        return _result("ESCALATE", None, ttl=ttl, pending=True, **fields)
+    return _result("ESCALATE", worker, ttl=ttl, pending=False, **fields)
+
+
+def _iter_transcript_objects(path):
+    if not isinstance(path, str) or path == "":
+        return
+    real = _agent_model._transcript_file(path)
+    if real is None:
+        return
+    blob = _agent_model._read_capped(real, _agent_model._TRANSCRIPT_CAP)
+    if blob is None:
+        return
+    for line in blob.decode("utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _tool_result_accepted(item):
+    """True when a transcript tool_result is a successful SubagentHandback result.
+
+    Content is a list of text blocks in the live transcript (line 15 of
+    agent-a3b369a67561c1917.jsonl) and a plain string in older tests ("ok").
+    A denied PreToolUse result sets is_error true on that tool_result item.
+    """
+    if not isinstance(item, dict) or item.get("type") != "tool_result":
+        return False
+    if item.get("is_error") is True:
+        return False
+    content = item.get("content")
+    return content is None or isinstance(content, (str, list))
+
+
+def _handback_scan(path):
+    """Scan a judge transcript for SubagentHandback tool_use / tool_result.
+
+    Returns tool_use_seen, tool_result_seen, and the last delivered
+    tool_input.message (not the tool_result body).
+    """
+    pending = {}
+    delivered = []
+    tool_use_seen = False
+    tool_result_seen = False
+    for obj in _iter_transcript_objects(path):
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if (
+                obj.get("type") == "assistant"
+                and item.get("type") == "tool_use"
+                and item.get("name") == "SubagentHandback"
+            ):
+                tool_use_seen = True
+                tool_id = item.get("id")
+                tool_input = item.get("input")
+                text = tool_input.get("message") if isinstance(tool_input, dict) else None
+                if isinstance(tool_id, str) and isinstance(text, str):
+                    pending[tool_id] = text
+            if item.get("type") == "tool_result":
+                tool_id = item.get("tool_use_id")
+                if isinstance(tool_id, str) and tool_id in pending:
+                    tool_result_seen = True
+                    if _tool_result_accepted(item):
+                        delivered.append(pending[tool_id])
+    text = delivered[-1] if delivered else None
+    return {
+        "tool_use_seen": tool_use_seen,
+        "tool_result_seen": tool_result_seen,
+        "text": text if isinstance(text, str) else None,
+    }
+
+
+def _last_assistant_text(path):
+    last = ""
+    for obj in _iter_transcript_objects(path):
+        if obj.get("type") != "assistant":
+            continue
+        message = obj.get("message")
+        if not isinstance(message, dict):
+            continue
+        parts = []
+        content = message.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+        text = "".join(parts)
+        if text:
+            last = text
+    return last or None
+
+
+def _background_transcript_path(payload, agent_id):
+    path = payload.get("agent_transcript_path") if isinstance(payload, dict) else None
+    if not isinstance(path, str) or path.strip() == "":
+        path = subagent_transcript_path(payload, agent_id)
+    if isinstance(path, str) and path.strip():
+        return path
+    return None
+
+
+def _background_decision_text(payload, agent_id):
+    """Decision source for a background judge, in spec order.
+
+    (1) SubagentHandback tool_input.message if a non-error tool_result
+    was recorded. Retry the transcript read up to 4 times with 0.25s
+    sleep so a late-flushed tool_result can land before falling back.
+    (2) SubagentStop last_assistant_message. (3) last assistant text
+    in the agent transcript file (agent_transcript_path, else the
+    constructed subagent path).
+    """
+    path = _background_transcript_path(payload, agent_id)
+    if isinstance(path, str) and path:
+        for attempt in range(_HANDBACK_RETRY_ATTEMPTS):
+            scan = _handback_scan(path)
+            handback = scan.get("text")
+            if isinstance(handback, str) and handback.strip():
+                return handback
+            waiting = scan.get("tool_use_seen") and not scan.get("tool_result_seen")
+            if not waiting or attempt >= _HANDBACK_RETRY_ATTEMPTS - 1:
+                break
+            leftover = remaining_budget()
+            if leftover is not None and leftover < (_HANDBACK_RETRY_SLEEP_S + 0.2):
+                break
+            time.sleep(_HANDBACK_RETRY_SLEEP_S)
+    last = payload.get("last_assistant_message") if isinstance(payload, dict) else None
+    if isinstance(last, str) and last.strip():
+        return last
+    if isinstance(path, str) and path:
+        fallback = _last_assistant_text(path)
+        if isinstance(fallback, str) and fallback.strip():
+            return fallback
+    return None
+
+
+def _handback_response_failed(response):
+    """True when PostToolUse tool_response shows a failed SubagentHandback.
+
+    tool_response is the toolUseResult from the judge transcript line 15:
+    {"success": true, "message": "Report delivered to your caller."}.
+    """
+    if not isinstance(response, dict):
+        return False
+    if response.get("is_error") is True:
+        return True
+    if response.get("success") is False:
+        return True
+    return False
+
+
+def _log_background_ingest_detail(conn, request, payload, agent_id, text, source):
+    """Ledger + events.jsonl flags for a background judge_incomplete close."""
+    path = _background_transcript_path(payload, agent_id)
+    scan = _handback_scan(path) if isinstance(path, str) else {}
+    decision = _parse_decision_text(text)
+    parse_ok = decision is not None
+    match = bool(parse_ok and decision.get("request_id") == request["request_id"])
+    last = payload.get("last_assistant_message") if isinstance(payload, dict) else None
+    _event(
+        conn,
+        "background_ingest_detail",
+        request_id=request["request_id"],
+        extra={
+            "source": source,
+            "transcript_path": path if isinstance(path, str) else "",
+            "handback_tool_use_seen": bool(scan.get("tool_use_seen")),
+            "handback_tool_result_seen": bool(scan.get("tool_result_seen")),
+            "last_message_present": isinstance(last, str) and bool(last.strip()),
+            "parse_ok": parse_ok,
+            "request_id_match": match,
+        },
+    )
+
+
+def _background_stop_lookup(conn, agent_id, session_id):
+    """Classify the ledger row for this judge agent_id.
+
+    Returns ("running", request_dict), ("failed", result), ("done", result),
+    or ("none", result). "done" is a silent no-op for a row already decided
+    by PostToolUse:SubagentHandback.
+    """
+    row = conn.execute(
+        """SELECT * FROM requests
+           WHERE judge_agent_id=? AND state='JUDGE_RUNNING'""",
+        (agent_id,),
+    ).fetchone()
+    if row is not None:
+        return "running", _request_dict(row)
+    closed = conn.execute(
+        """SELECT * FROM requests
+           WHERE judge_agent_id=? AND state='FAILED_CLOSED'""",
+        (agent_id,),
+    ).fetchone()
+    if closed is not None and closed["decision"] == "judge_incomplete":
+        return "failed", _result(
+            None,
+            failed_closed=True,
+            reason="judge_incomplete",
+            request_id=closed["request_id"],
+        )
+    other = conn.execute(
+        "SELECT request_id FROM requests WHERE judge_agent_id=? LIMIT 1",
+        (agent_id,),
+    ).fetchone()
+    if other is not None:
+        return "done", _result(None, uncorrelated=True)
+    _event(
+        conn,
+        "judge_uncorrelated",
+        session_id=session_id,
+        extra={"agent_id": agent_id},
+    )
+    return "none", _result(None, uncorrelated=True)
+
+
 def _ingest_judge_result(payload):
     """Validate a finished judge and maybe mint one grant. Uncorrelated input is a no-op."""
     if not isinstance(payload, dict):
@@ -1898,6 +2166,23 @@ def _ingest_judge_result(payload):
                 return _result(None, uncorrelated=True)
             request = _request_dict(row)
             response = payload.get("tool_response")
+            # tool_response.status and agentId confirmed from main transcript
+            # toolUseResult for toolu_0144PTPhhZ42QUr26teuFUkA (async_launched).
+            if isinstance(response, dict) and response.get("status") == "async_launched":
+                agent_id = response.get("agentId") if isinstance(response.get("agentId"), str) else ""
+                resolved = response.get("resolvedModel")
+                model_text = resolved if isinstance(resolved, str) else ""
+                conn.execute(
+                    "UPDATE requests SET judge_agent_id=?, judge_model=?, updated=? WHERE request_id=?",
+                    (agent_id, model_text, time.time(), request["request_id"]),
+                )
+                _event(
+                    conn,
+                    "judge_backgrounded",
+                    request_id=request["request_id"],
+                    extra={"agent_id": agent_id},
+                )
+                return _result(None, backgrounded=True, request_id=request["request_id"])
             if not isinstance(response, dict) or response.get("status") != "completed":
                 return _closed_result(conn, request, "judge_incomplete")
             if policy is None or not policy.get("enabled") or read_switch() != "active":
@@ -1926,24 +2211,7 @@ def _ingest_judge_result(payload):
             decision = _parse_decision_text("".join(parts))
             if decision is None or decision.get("request_id") != request["request_id"]:
                 return _closed_result(conn, request, "judge_invalid_json")
-            chosen = decision["decision"]
-            fields = _decision_fields(decision, request)
-            if chosen in ("CONTINUE", "RETRY", "STOP"):
-                _transition(conn, request["request_id"], "JUDGED_" + chosen, decision=chosen)
-                _event(conn, "judge_decided", request_id=request["request_id"], extra={"decision": chosen})
-                return _result(chosen, **fields)
-            if not _worker_quota_ok(conn, policy, request.get("session_id") or "", request.get("task_id") or ""):
-                _transition(conn, request["request_id"], "JUDGED_STOP", decision="QUOTA_EXHAUSTED")
-                _event(conn, "quota_exhausted", request_id=request["request_id"], extra={"reason": "QUOTA_EXHAUSTED"})
-                fields["rationale"] = decision.get("rationale") or ""
-                return _result("STOP", reason="QUOTA_EXHAUSTED", **fields)
-            worker, _digest = _issue_grant(conn, request, decision, policy)
-            _event(conn, "judge_decided", request_id=request["request_id"], extra={"decision": "ESCALATE"})
-            ttl = effective_limits(policy)["grant_ttl_seconds"]
-            pending = bool(request.get("pending_digest"))
-            if pending:
-                return _result("ESCALATE", None, ttl=ttl, pending=True, **fields)
-            return _result("ESCALATE", worker, ttl=ttl, pending=False, **fields)
+            return _apply_parsed_decision(conn, request, decision, policy)
 
 
 def _close_running(conn, tool_use_id, reason):
@@ -2017,6 +2285,171 @@ def ingest_judge_result(payload):
         return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
     except Exception:
         request_id = _fail_ingest(payload)
+        return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
+
+
+def _judge_type_name(policy):
+    judge_type = _DEFAULT_JUDGE_AGENT_TYPE
+    if isinstance(policy, dict):
+        raw = policy.get("judge_agent_type")
+        if isinstance(raw, str) and raw:
+            judge_type = raw
+    return judge_type
+
+
+def _fail_background_ingest(payload):
+    """Fail-close the JUDGE_RUNNING row for this SubagentStop agent_id."""
+    agent_id = ""
+    if isinstance(payload, dict) and isinstance(payload.get("agent_id"), str):
+        agent_id = payload["agent_id"].strip()
+    request_id = ""
+    try:
+        with _db() as conn:
+            with _Tx(conn):
+                _sweep(conn, time.time())
+                row = None
+                if agent_id:
+                    row = conn.execute(
+                        """SELECT request_id, state FROM requests
+                           WHERE judge_agent_id=? AND state='JUDGE_RUNNING'""",
+                        (agent_id,),
+                    ).fetchone()
+                if row is None:
+                    return ""
+                request_id = row["request_id"]
+                _fail_closed(conn, request_id, "judge_ingest_error")
+    except Exception:
+        return request_id
+    return request_id
+
+
+def _apply_background_decision(conn, request, payload, agent_id, policy, text, source):
+    """Parse text onto a JUDGE_RUNNING row. Fail-closed logs background_ingest_detail."""
+    path = _background_transcript_path(payload, agent_id)
+    readable, models = _assistant_models(path) if isinstance(path, str) else (False, [])
+    if not readable or not models:
+        _event(conn, "coverage_warning", request_id=request["request_id"], extra={"agent_id": agent_id})
+    elif any(model not in policy["accepted_opus_models"] for model in models):
+        return _closed_result(conn, request, "judge_wrong_model")
+    decision = _parse_decision_text(text)
+    if decision is None or decision.get("request_id") != request["request_id"]:
+        _log_background_ingest_detail(conn, request, payload, agent_id, text, source)
+        return _closed_result(conn, request, "judge_incomplete")
+    return _apply_parsed_decision(conn, request, decision, policy)
+
+
+def _ingest_handback_decision(payload):
+    """Ingest PostToolUse:SubagentHandback for a tracked background opus-judge.
+
+    PostToolUse payload fields, from
+    fixtures/opus-arbitration/workflow/20261105T043810.012617Z-PostToolUse-Read.json
+    (inside a subagent): hook_event_name, tool_name, tool_input, tool_response,
+    tool_use_id, agent_id, agent_type, session_id, transcript_path, cwd.
+    SubagentHandback tool_input.message from the opus-judge transcript
+    (agent-a3b369a67561c1917.jsonl line 14): {"message": <decision JSON string>}.
+    SubagentHandback tool_response from the same transcript's toolUseResult
+    (line 15): {"success": true, "message": "Report delivered to your caller."}
+    with no is_error key.
+    """
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "PostToolUse":
+        return _result(None, uncorrelated=True)
+    if payload.get("tool_name") != "SubagentHandback":
+        return _result(None, uncorrelated=True)
+    agent_type = payload.get("agent_type")
+    # Cheap pre-check: ordinary handbacks skip load_policy(), _sweep, and the ledger.
+    if not isinstance(agent_type, str) or agent_type != _DEFAULT_JUDGE_AGENT_TYPE:
+        return _result(None, uncorrelated=True)
+    agent_id = payload.get("agent_id")
+    if not isinstance(agent_id, str) or agent_id.strip() == "":
+        return _result(None, uncorrelated=True)
+    agent_id = agent_id.strip()
+    if _handback_response_failed(payload.get("tool_response")):
+        return _result(None, uncorrelated=True)
+    tool_input = payload.get("tool_input")
+    text = tool_input.get("message") if isinstance(tool_input, dict) else None
+    policy = load_policy()
+    if agent_type != _judge_type_name(policy):
+        return _result(None, uncorrelated=True)
+    with _db() as conn:
+        with _Tx(conn):
+            _sweep(conn, time.time())
+            row = conn.execute(
+                """SELECT * FROM requests
+                   WHERE judge_agent_id=? AND state='JUDGE_RUNNING'""",
+                (agent_id,),
+            ).fetchone()
+            if row is None:
+                return _result(None, uncorrelated=True)
+            request = _request_dict(row)
+            if policy is None or not policy.get("enabled") or read_switch() != "active":
+                return _closed_result(conn, request, "judge_disabled")
+            return _apply_background_decision(
+                conn, request, payload, agent_id, policy, text, "handback_posttool",
+            )
+
+
+def ingest_handback_decision(payload):
+    """Validate a background judge's SubagentHandback. Uncorrelated input is a no-op."""
+    try:
+        return _ingest_handback_decision(payload)
+    except TransitionError:
+        request_id = _fail_background_ingest(payload)
+        return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
+    except Exception:
+        request_id = _fail_background_ingest(payload)
+        return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
+
+
+def _ingest_background_judge(payload):
+    """Ingest a SubagentStop for a background opus-judge. Other stops are no-ops."""
+    if not isinstance(payload, dict) or payload.get("hook_event_name") != "SubagentStop":
+        return _result(None, uncorrelated=True)
+    agent_type = payload.get("agent_type")
+    # Cheap pre-check: ordinary stops skip load_policy(), _sweep, and the ledger.
+    # Policy may rename the judge type; only load it after the default matches.
+    if not isinstance(agent_type, str) or agent_type != _DEFAULT_JUDGE_AGENT_TYPE:
+        return _result(None, uncorrelated=True)
+    agent_id = payload.get("agent_id")
+    if not isinstance(agent_id, str) or agent_id.strip() == "":
+        return _result(None, uncorrelated=True)
+    agent_id = agent_id.strip()
+    session_id = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+    policy = load_policy()
+    if agent_type != _judge_type_name(policy):
+        return _result(None, uncorrelated=True)
+    with _db() as conn:
+        with _Tx(conn):
+            _sweep(conn, time.time())
+            kind, early = _background_stop_lookup(conn, agent_id, session_id)
+            if kind != "running":
+                return early
+            request = early
+            if policy is None or not policy.get("enabled") or read_switch() != "active":
+                return _closed_result(conn, request, "judge_disabled")
+    text = _background_decision_text(payload, agent_id)
+    with _db() as conn:
+        with _Tx(conn):
+            _sweep(conn, time.time())
+            kind, early = _background_stop_lookup(conn, agent_id, session_id)
+            if kind != "running":
+                return early
+            request = early
+            if policy is None or not policy.get("enabled") or read_switch() != "active":
+                return _closed_result(conn, request, "judge_disabled")
+            return _apply_background_decision(
+                conn, request, payload, agent_id, policy, text, "subagentstop",
+            )
+
+
+def ingest_background_judge(payload):
+    """Validate a background judge's SubagentStop. Uncorrelated input is a no-op."""
+    try:
+        return _ingest_background_judge(payload)
+    except TransitionError:
+        request_id = _fail_background_ingest(payload)
+        return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
+    except Exception:
+        request_id = _fail_background_ingest(payload)
         return _result(None, failed_closed=True, reason="judge_ingest_error", request_id=request_id or "")
 
 

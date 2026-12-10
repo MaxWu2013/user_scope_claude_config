@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -133,7 +134,6 @@ def test_decisions(suite):
             ("U15", "fenced", {"fence": True}, "judge_invalid_json"),
             ("U15", "extra key", {"extra_key": True}, "judge_invalid_json"),
             ("U16", "wrong request id", {"request_id_override": "esc-wrongwrongwrong"}, "judge_invalid_json"),
-            ("U17", "async launched", {"async_launched": True}, "judge_incomplete"),
             ("U10", "sonnet resolved model", {"resolved_model": "claude-sonnet-5-5"}, "judge_wrong_model"),
         )
         for number, label, options, code in rejected:
@@ -163,6 +163,31 @@ def test_decisions(suite):
                 and "Do not relaunch the judge" in text,
                 "state=%s text=%r" % (state, text[:240]),
             )
+        pending_payload = base.agent_payload(
+            world, model="opus", session_id="sess-async-pending",
+            description="async pending", prompt="wait for background judge",
+        )
+        pending_launched = launch_judge(world, pending_payload)
+        pending_agent = "a" + "7" * 16
+        pending_posted = run_post(world, base.judge_result(
+            world, pending_launched["request_id"], pending_launched["tool_use_id"], "ESCALATE",
+            session_id="sess-async-pending", agent_id=pending_agent, async_launched=True,
+        ))
+        pending_text = context_of(pending_posted)
+        pending_state = base.arb.show_request(pending_launched["request_id"])["state"]
+        pending_events = (world.home / ".claude" / "logs" / "opus-arbitration" / "events.jsonl").read_text(encoding="utf-8")
+        suite.check(
+            "U17",
+            "async_launched emits ARBITRATION_PENDING and stays JUDGE_RUNNING",
+            pending_posted.returncode == 0
+            and "ARBITRATION_PENDING" in pending_text
+            and pending_launched["request_id"] in pending_text
+            and "Wait for its completion notification" in pending_text
+            and pending_state == "JUDGE_RUNNING"
+            and "judge_backgrounded" in pending_events
+            and "ARBITRATION_FAILED" not in pending_text,
+            "state=%s text=%r" % (pending_state, pending_text[:240]),
+        )
     finally:
         world.close()
 
@@ -1304,9 +1329,521 @@ def test_stage_result(suite):
         world.close()
 
 
+def test_background_judge_handoff(suite):
+    world = base.World()
+    try:
+        payload = base.agent_payload(
+            world, model="opus", session_id="sess-stop-cont",
+            description="stop continue", prompt="background continue",
+        )
+        launched = launch_judge(world, payload)
+        agent_id = "a" + "a" * 16
+        run_post(world, base.judge_result(
+            world, launched["request_id"], launched["tool_use_id"], "CONTINUE",
+            session_id="sess-stop-cont", agent_id=agent_id, async_launched=True,
+        ))
+        records, _text = base.handback_records(launched["request_id"], "CONTINUE")
+        path = base.write_subagent_transcript(world, "sess-stop-cont", agent_id, records)
+        posted = run_post(world, base.subagent_stop(
+            world, "sess-stop-cont", agent_id, agent_transcript_path=path,
+        ))
+        text = context_of(posted)
+        state = base.arb.show_request(launched["request_id"])["state"]
+        grants = [row for row in base.rows(world, "grants") if row.get("request_id") == launched["request_id"]]
+        suite.check(
+            "BG",
+            "SubagentStop handback CONTINUE emits the decision and no grant",
+            posted.returncode == 0
+            and "decision=CONTINUE" in text
+            and state == "JUDGED_CONTINUE"
+            and grants == [],
+            "state=%s text=%r grants=%s" % (state, text[:240], grants),
+        )
+
+        esc_payload = base.agent_payload(
+            world, model="opus", session_id="sess-stop-esc",
+            description="stop escalate", prompt="background escalate",
+        )
+        esc_launched = launch_judge(world, esc_payload)
+        esc_agent = "a" + "b" * 16
+        run_post(world, base.judge_result(
+            world, esc_launched["request_id"], esc_launched["tool_use_id"], "ESCALATE",
+            session_id="sess-stop-esc", agent_id=esc_agent, async_launched=True,
+        ))
+        esc_records, _esc_text = base.handback_records(esc_launched["request_id"], "ESCALATE")
+        esc_path = base.write_subagent_transcript(world, "sess-stop-esc", esc_agent, esc_records)
+        esc_posted = run_post(world, base.subagent_stop(
+            world, "sess-stop-esc", esc_agent, agent_transcript_path=esc_path,
+        ))
+        esc_text = context_of(esc_posted)
+        allowed = base.run_gate(world, {**esc_payload, "tool_use_id": "stop-reissue-1"})
+        kind, reason = base.verdict(allowed)
+        again = base.run_gate(world, {**esc_payload, "tool_use_id": "stop-reissue-2"})
+        again_kind, again_reason = base.verdict(again)
+        suite.check(
+            "BG",
+            "SubagentStop ESCALATE grants once and allows the re-issued original call",
+            esc_posted.returncode == 0
+            and "decision=ESCALATE" in esc_text
+            and kind == "allow" and allowed.stdout == ""
+            and again_kind == "deny",
+            "text=%r first=%s second=%s %s" % (esc_text[:200], kind, again_kind, again_reason[:120]),
+        )
+
+        fall_payload = base.agent_payload(
+            world, model="opus", session_id="sess-stop-fall",
+            description="stop fallback", prompt="background fallback",
+        )
+        fall_launched = launch_judge(world, fall_payload)
+        fall_agent = "a" + "c" * 16
+        run_post(world, base.judge_result(
+            world, fall_launched["request_id"], fall_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-stop-fall", agent_id=fall_agent, async_launched=True,
+        ))
+        fall_records, fall_text = base.last_message_records(fall_launched["request_id"], "CONTINUE")
+        fall_path = base.write_subagent_transcript(world, "sess-stop-fall", fall_agent, fall_records)
+        fall_posted = run_post(world, base.subagent_stop(
+            world, "sess-stop-fall", fall_agent,
+            last_assistant_message=fall_text,
+            agent_transcript_path=fall_path,
+        ))
+        suite.check(
+            "BG",
+            "SubagentStop last-message fallback parses CONTINUE",
+            fall_posted.returncode == 0
+            and "decision=CONTINUE" in context_of(fall_posted)
+            and base.arb.show_request(fall_launched["request_id"])["state"] == "JUDGED_CONTINUE",
+            context_of(fall_posted)[:240],
+        )
+
+        mis_payload = base.agent_payload(
+            world, model="opus", session_id="sess-stop-mis",
+            description="stop mismatch", prompt="background mismatch",
+        )
+        mis_launched = launch_judge(world, mis_payload)
+        mis_agent = "a" + "d" * 16
+        run_post(world, base.judge_result(
+            world, mis_launched["request_id"], mis_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-stop-mis", agent_id=mis_agent, async_launched=True,
+        ))
+        wrong = json.dumps(base.decision_body("esc-wrongwrongwrong", "CONTINUE"), separators=(",", ":"))
+        mis_posted = run_post(world, base.subagent_stop(
+            world, "sess-stop-mis", mis_agent, last_assistant_message=wrong,
+        ))
+        mis_text = context_of(mis_posted)
+        mis_state = base.arb.show_request(mis_launched["request_id"])["state"]
+        suite.check(
+            "BG",
+            "SubagentStop request_id mismatch fail-closes",
+            mis_posted.returncode == 0
+            and "ARBITRATION_FAILED" in mis_text
+            and "reason=judge_incomplete" in mis_text
+            and mis_state == "FAILED_CLOSED",
+            "state=%s text=%r" % (mis_state, mis_text[:240]),
+        )
+
+        to_payload = base.agent_payload(
+            world, model="opus", session_id="sess-stop-to",
+            description="stop timeout", prompt="background timeout",
+        )
+        to_launched = launch_judge(world, to_payload)
+        to_agent = "a" + "e" * 16
+        run_post(world, base.judge_result(
+            world, to_launched["request_id"], to_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-stop-to", agent_id=to_agent, async_launched=True,
+        ))
+        db = world.home / ".claude" / "logs" / "opus-arbitration" / "ledger.db"
+        conn = sqlite3.connect(db)
+        aged = time.time() - (base.arb.JUDGE_BACKGROUND_TIMEOUT_S + 30)
+        conn.execute(
+            "UPDATE requests SET created=?, updated=? WHERE request_id=?",
+            (aged, aged, to_launched["request_id"]),
+        )
+        conn.commit()
+        conn.close()
+        to_posted = run_post(world, base.subagent_stop(
+            world, "sess-stop-to", to_agent, last_assistant_message="still running",
+        ))
+        to_text = context_of(to_posted)
+        to_state = base.arb.show_request(to_launched["request_id"])["state"]
+        suite.check(
+            "BG",
+            "SubagentStop sweep times out a stale background judge",
+            to_posted.returncode == 0
+            and to_state == "FAILED_CLOSED"
+            and base.arb.show_request(to_launched["request_id"])["decision"] == "judge_incomplete"
+            and "ARBITRATION_FAILED" in to_text
+            and "reason=judge_incomplete" in to_text,
+            "state=%s text=%r" % (to_state, to_text[:240]),
+        )
+    finally:
+        world.close()
+
+
+def test_replay_esc_aac2f8b8_background_judge(suite):
+    world = base.World()
+    try:
+        payload = base.agent_payload(
+            world, model="opus", session_id="sess-replay-esc",
+            description="Review PR #2 read-only", prompt="Review PR #2 read-only",
+        )
+        launched = launch_judge(world, payload)
+        agent_id = base.REPLAY_FIXTURE_AGENT_ID
+        pending_posted = run_post(world, base.judge_result(
+            world, launched["request_id"], launched["tool_use_id"], "CONTINUE",
+            session_id="sess-replay-esc", agent_id=agent_id, async_launched=True,
+        ))
+        pending_text = context_of(pending_posted)
+        pending_state = base.arb.show_request(launched["request_id"])["state"]
+        pending_events = base.events_blob(world)
+        suite.check(
+            "BG",
+            "replay PostToolUse async_launched emits ARBITRATION_PENDING",
+            pending_posted.returncode == 0
+            and pending_state == "JUDGE_RUNNING"
+            and base.arb.show_request(launched["request_id"]).get("judge_agent_id") == agent_id
+            and "ARBITRATION_PENDING" in pending_text
+            and launched["request_id"] in pending_text
+            and "Wait for its completion notification" in pending_text
+            and "judge_backgrounded" in pending_events
+            and "judge_incomplete" not in pending_events
+            and "ARBITRATION_FAILED" not in pending_text,
+            "state=%s text=%r" % (pending_state, pending_text[:240]),
+        )
+
+        denied = []
+        for index in range(3):
+            records, _text = base.handback_records(
+                launched["request_id"], "CONTINUE", delivered=False,
+                tool_use_id="hb-den-%s" % index,
+            )
+            denied.extend(records)
+        path = base.write_subagent_transcript(world, "sess-replay-esc", agent_id, denied)
+        posted = run_post(world, base.subagent_stop(
+            world, "sess-replay-esc", agent_id,
+            last_assistant_message=base.replay_decision_text(launched["request_id"]),
+            agent_transcript_path=path,
+        ))
+        text = context_of(posted)
+        state = base.arb.show_request(launched["request_id"])["state"]
+        grants = [row for row in base.rows(world, "grants") if row.get("request_id") == launched["request_id"]]
+        events = base.events_blob(world)
+        suite.check(
+            "BG",
+            "replay SubagentStop CONTINUE tells the main session not to use Opus",
+            posted.returncode == 0
+            and state == "JUDGED_CONTINUE"
+            and grants == []
+            and "ARBITRATION_DECISION" in text
+            and "decision=CONTINUE" in text
+            and "Do not use Opus" in text
+            and "judge_decided" in events
+            and "judge_incomplete" not in events,
+            "state=%s text=%r grants=%s" % (state, text[:240], grants),
+        )
+
+        fall_payload = base.agent_payload(
+            world, model="opus", session_id="sess-replay-fall",
+            description="Review PR #2 read-only", prompt="Review PR #2 read-only",
+        )
+        fall_launched = launch_judge(world, fall_payload)
+        fall_agent = "a" + "c" * 16
+        run_post(world, base.judge_result(
+            world, fall_launched["request_id"], fall_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-replay-fall", agent_id=fall_agent, async_launched=True,
+        ))
+        fall_path = (
+            world.home / ".claude" / "projects" / "demo" / "sess-replay-fall" / "subagents"
+            / ("agent-%s.jsonl" % fall_agent)
+        )
+        fall_path.parent.mkdir(parents=True, exist_ok=True)
+        fall_path.write_text(
+            base.replay_fallback_transcript(fall_launched["request_id"]), encoding="utf-8",
+        )
+        fall_posted = run_post(world, base.subagent_stop(
+            world, "sess-replay-fall", fall_agent, agent_transcript_path=fall_path,
+        ))
+        suite.check(
+            "BG",
+            "replay agent_transcript_path fallback emits CONTINUE",
+            fall_posted.returncode == 0
+            and "decision=CONTINUE" in context_of(fall_posted)
+            and "Do not use Opus" in context_of(fall_posted)
+            and base.arb.show_request(fall_launched["request_id"])["state"] == "JUDGED_CONTINUE",
+            context_of(fall_posted)[:240],
+        )
+    finally:
+        world.close()
+
+
+def test_handback_ingest_race(suite):
+    world = base.World()
+    try:
+        payload = base.agent_payload(
+            world, model="opus", session_id="sess-hb-cont",
+            description="handback continue", prompt="handback continue work",
+        )
+        launched = launch_judge(world, payload)
+        agent_id = "a" + "a" * 16
+        run_post(world, base.judge_result(
+            world, launched["request_id"], launched["tool_use_id"], "CONTINUE",
+            session_id="sess-hb-cont", agent_id=agent_id, async_launched=True,
+        ))
+        posted = run_post(world, base.handback_post(
+            world, "sess-hb-cont", agent_id, launched["request_id"], "CONTINUE",
+        ))
+        text = context_of(posted)
+        state = base.arb.show_request(launched["request_id"])["state"]
+        grants = [row for row in base.rows(world, "grants") if row.get("request_id") == launched["request_id"]]
+        events = base.events_blob(world)
+        suite.check(
+            "HB",
+            "PostToolUse SubagentHandback CONTINUE emits the decision and no grant",
+            posted.returncode == 0
+            and "decision=CONTINUE" in text
+            and state == "JUDGED_CONTINUE"
+            and grants == []
+            and "judge_decided" in events,
+            "state=%s text=%r grants=%s" % (state, text[:240], grants),
+        )
+        stop_posted = run_post(world, base.subagent_stop(
+            world, "sess-hb-cont", agent_id,
+        ))
+        suite.check(
+            "HB",
+            "SubagentStop after handback CONTINUE emits nothing and does not fail-close",
+            stop_posted.returncode == 0
+            and context_of(stop_posted) == ""
+            and base.arb.show_request(launched["request_id"])["state"] == "JUDGED_CONTINUE"
+            and "judge_incomplete" not in base.events_blob(world),
+            "state=%s text=%r" % (
+                base.arb.show_request(launched["request_id"])["state"],
+                context_of(stop_posted)[:200],
+            ),
+        )
+
+        esc_payload = base.agent_payload(
+            world, model="opus", session_id="sess-hb-esc",
+            description="handback escalate", prompt="handback escalate work",
+        )
+        esc_launched = launch_judge(world, esc_payload)
+        esc_agent = "a" + "b" * 16
+        run_post(world, base.judge_result(
+            world, esc_launched["request_id"], esc_launched["tool_use_id"], "ESCALATE",
+            session_id="sess-hb-esc", agent_id=esc_agent, async_launched=True,
+        ))
+        esc_posted = run_post(world, base.handback_post(
+            world, "sess-hb-esc", esc_agent, esc_launched["request_id"], "ESCALATE",
+        ))
+        allowed = base.run_gate(world, {**esc_payload, "tool_use_id": "hb-reissue-1"})
+        kind, reason = base.verdict(allowed)
+        again = base.run_gate(world, {**esc_payload, "tool_use_id": "hb-reissue-2"})
+        again_kind, again_reason = base.verdict(again)
+        stop_esc = run_post(world, base.subagent_stop(world, "sess-hb-esc", esc_agent))
+        suite.check(
+            "HB",
+            "PostToolUse SubagentHandback ESCALATE grants once; SubagentStop is a no-op",
+            esc_posted.returncode == 0
+            and "decision=ESCALATE" in context_of(esc_posted)
+            and kind == "allow" and allowed.stdout == ""
+            and again_kind == "deny"
+            and stop_esc.returncode == 0
+            and context_of(stop_esc) == ""
+            and "judge_incomplete" not in base.events_blob(world),
+            "text=%r first=%s second=%s stop=%r" % (
+                context_of(esc_posted)[:200], kind, again_kind, context_of(stop_esc)[:120],
+            ),
+        )
+
+        delay_payload = base.agent_payload(
+            world, model="opus", session_id="sess-hb-delay",
+            description="handback delay", prompt="handback delayed result",
+        )
+        delay_launched = launch_judge(world, delay_payload)
+        delay_agent = "a" + "c" * 16
+        run_post(world, base.judge_result(
+            world, delay_launched["request_id"], delay_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-hb-delay", agent_id=delay_agent, async_launched=True,
+        ))
+        records, _text = base.handback_records(delay_launched["request_id"], "CONTINUE")
+        base.write_subagent_transcript(world, "sess-hb-delay", delay_agent, records[:1])
+
+        def write_result():
+            time.sleep(0.3)
+            base.write_subagent_transcript(world, "sess-hb-delay", delay_agent, records)
+
+        writer = threading.Thread(target=write_result)
+        writer.start()
+        delay_posted = run_post(world, base.subagent_stop(
+            world, "sess-hb-delay", delay_agent,
+        ))
+        writer.join(2)
+        suite.check(
+            "HB",
+            "SubagentStop waits for a late-flushed handback tool_result",
+            delay_posted.returncode == 0
+            and "decision=CONTINUE" in context_of(delay_posted)
+            and base.arb.show_request(delay_launched["request_id"])["state"] == "JUDGED_CONTINUE"
+            and "judge_incomplete" not in base.events_blob(world),
+            context_of(delay_posted)[:240],
+        )
+
+        shape_payload = base.agent_payload(
+            world, model="opus", session_id="sess-hb-shape",
+            description="handback shape", prompt="handback real shape",
+        )
+        shape_launched = launch_judge(world, shape_payload)
+        shape_agent = "a" + "d" * 16
+        run_post(world, base.judge_result(
+            world, shape_launched["request_id"], shape_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-hb-shape", agent_id=shape_agent, async_launched=True,
+        ))
+        shape_path = (
+            world.home / ".claude" / "projects" / "demo" / "sess-hb-shape" / "subagents"
+            / ("agent-%s.jsonl" % shape_agent)
+        )
+        shape_path.parent.mkdir(parents=True, exist_ok=True)
+        shape_path.write_text(
+            base.replay_handback_transcript(shape_launched["request_id"]), encoding="utf-8",
+        )
+        shape_posted = run_post(world, base.subagent_stop(
+            world, "sess-hb-shape", shape_agent, agent_transcript_path=shape_path,
+        ))
+        suite.check(
+            "HB",
+            "real tool_use-only handback with list tool_result content emits CONTINUE",
+            shape_posted.returncode == 0
+            and "decision=CONTINUE" in context_of(shape_posted)
+            and base.arb.show_request(shape_launched["request_id"])["state"] == "JUDGED_CONTINUE",
+            context_of(shape_posted)[:240],
+        )
+
+        mis_payload = base.agent_payload(
+            world, model="opus", session_id="sess-hb-mis",
+            description="handback mismatch", prompt="handback mismatch work",
+        )
+        mis_launched = launch_judge(world, mis_payload)
+        mis_agent = "a" + "e" * 16
+        run_post(world, base.judge_result(
+            world, mis_launched["request_id"], mis_launched["tool_use_id"], "CONTINUE",
+            session_id="sess-hb-mis", agent_id=mis_agent, async_launched=True,
+        ))
+        wrong = json.dumps(base.decision_body("esc-wrongwrongwrong", "CONTINUE"), separators=(",", ":"))
+        mis_posted = run_post(world, base.handback_post(
+            world, "sess-hb-mis", mis_agent, mis_launched["request_id"], "CONTINUE",
+            message=wrong,
+        ))
+        mis_text = context_of(mis_posted)
+        mis_state = base.arb.show_request(mis_launched["request_id"])["state"]
+        mis_events = base.events_blob(world)
+        suite.check(
+            "HB",
+            "handback request_id mismatch fail-closes with background_ingest_detail",
+            mis_posted.returncode == 0
+            and "ARBITRATION_FAILED" in mis_text
+            and "reason=judge_incomplete" in mis_text
+            and mis_state == "FAILED_CLOSED"
+            and "background_ingest_detail" in mis_events
+            and '"source":"handback_posttool"' in mis_events
+            and '"request_id_match":false' in mis_events,
+            "state=%s text=%r" % (mis_state, mis_text[:240]),
+        )
+    finally:
+        world.close()
+
+    ordinary_world = base.World()
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "opus_post_ordinary_handback", POST,
+        )
+        post = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(post)
+        post.arb = base.arb
+        saved = base.arb.load_policy
+
+        def boom():
+            raise RuntimeError("broken policy loader")
+
+        base.arb.load_policy = boom
+        try:
+            payload = base.handback_post(
+                ordinary_world, "sess-hb-ord", "a" + "1" * 16, "esc-ordinaryordinary",
+                "CONTINUE", agent_type="general-purpose",
+            )
+            buf = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stdout(buf):
+                code = post._handle(payload)
+        finally:
+            base.arb.load_policy = saved
+        db = ordinary_world.home / ".claude" / "logs" / "opus-arbitration" / "ledger.db"
+        events = ordinary_world.home / ".claude" / "logs" / "opus-arbitration" / "events.jsonl"
+        suite.check(
+            "HB",
+            "ordinary SubagentHandback with broken policy loader is a no-op",
+            code == 0
+            and buf.getvalue() == ""
+            and not db.exists()
+            and not events.exists(),
+            "exit=%s stdout=%r db=%s events=%s" % (
+                code, buf.getvalue()[:200], db.exists(), events.exists(),
+            ),
+        )
+    finally:
+        ordinary_world.close()
+
+
+def test_ordinary_subagent_stop_broken_policy(suite):
+    world = base.World()
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "opus_post_ordinary_stop", POST,
+        )
+        post = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(post)
+        post.arb = base.arb
+        saved = base.arb.load_policy
+
+        def boom():
+            raise RuntimeError("broken policy loader")
+
+        base.arb.load_policy = boom
+        try:
+            payload = base.subagent_stop(
+                world, "sess-ordinary-stop", "a" + "1" * 16, agent_type="general-purpose",
+            )
+            buf = io.StringIO()
+            import contextlib
+            with contextlib.redirect_stdout(buf):
+                code = post._handle(payload)
+        finally:
+            base.arb.load_policy = saved
+        db = world.home / ".claude" / "logs" / "opus-arbitration" / "ledger.db"
+        events = world.home / ".claude" / "logs" / "opus-arbitration" / "events.jsonl"
+        suite.check(
+            "BG",
+            "ordinary SubagentStop with broken policy loader is a no-op",
+            code == 0
+            and buf.getvalue() == ""
+            and not db.exists()
+            and not events.exists(),
+            "exit=%s stdout=%r db=%s events=%s" % (
+                code, buf.getvalue()[:200], db.exists(), events.exists(),
+            ),
+        )
+    finally:
+        world.close()
+
+
 def main():
     suite = base.Suite()
     test_decisions(suite)
+    test_background_judge_handoff(suite)
+    test_replay_esc_aac2f8b8_background_judge(suite)
+    test_handback_ingest_race(suite)
+    test_ordinary_subagent_stop_broken_policy(suite)
     test_retry_wording(suite)
     test_general_purpose_footer(suite)
     test_import_failure(suite)

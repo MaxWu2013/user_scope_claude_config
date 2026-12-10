@@ -614,6 +614,15 @@ def _agent(data, proved):
     if not result.get("ok"):
         if result.get("reason") == "ALREADY_DECIDED":
             decided = result.get("decision") or "UNKNOWN"
+            request = result.get("request") or {}
+            if request.get("state") == "FAILED_CLOSED":
+                request_id = request.get("request_id") or ""
+                return _deny_agent(
+                    data,
+                    "ARBITRATION_FAILED request_id=%s reason=%s. Opus stays denied for this task; "
+                    "continue without Opus or report the blocker. Do not relaunch the judge for this request."
+                    % (request_id, decided),
+                )
             return _deny_agent(
                 data,
                 "ARBITRATION_ALREADY_DECIDED decision=%s; do not retry Opus for this task" % decided,

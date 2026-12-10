@@ -75,6 +75,16 @@
           "timeout": 5
         }
       ]
+    },
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "python3 \"$HOME/.claude/hooks/opus-arbitration-post.py\"",
+          "onFailure": "continue",
+          "timeout": 10
+        }
+      ]
     }
   ]
 }
