@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""Tests for the PR-review lane policy, schema and budget accounting.
+
+Prints a table and `Tally: N passed, M failed`. Exits non-zero on failure.
+HOME and the ledger are temp paths, so the live switch and ledger are never written.
+"""
+
+import datetime
+import json
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+
+import _opus_arbitration as arb
+import _review_lane as lane
+
+POLICY = ROOT / "data" / "opus-arbitration-policy.json"
+LANE_POLICY = ROOT / "data" / "opus-pr-review-policy.json"
+ENV_KEYS = (
+    "CLAUDE_ROUTING",
+    "CLAUDE_ROUTING_MODE",
+    "CLAUDE_ROUTING_UNATTENDED",
+)
+
+
+class Suite:
+    def __init__(self):
+        self.passed = 0
+        self.failed = 0
+        self.failures = []
+
+    def check(self, number, name, ok, detail=""):
+        status = "PASS" if ok else "FAIL"
+        print("%4s  %-78s %s" % (number, name, status))
+        if ok:
+            self.passed += 1
+        else:
+            self.failed += 1
+            self.failures.append("%s %s: %s" % (number, name, detail))
+            if detail:
+                print("      %s" % detail)
+
+
+class World:
+    def __init__(self):
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="review-lane-")))
+        self.home = self.root / "home"
+        self.home.mkdir()
+        data = self.home / ".claude" / "hooks" / "data"
+        data.mkdir(parents=True)
+        shutil.copy(POLICY, data / "opus-arbitration-policy.json")
+        shutil.copy(LANE_POLICY, data / "opus-pr-review-policy.json")
+        self._home = os.environ.get("HOME")
+        self._env = {key: os.environ.get(key) for key in ENV_KEYS}
+        os.environ["HOME"] = str(self.home)
+        for key in ENV_KEYS:
+            os.environ.pop(key, None)
+
+    def close(self):
+        if self._home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = self._home
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+def shipped_dict():
+    return json.loads(LANE_POLICY.read_text(encoding="utf-8"))
+
+
+def enabled_policy():
+    data = shipped_dict()
+    data["enabled"] = True
+    return data
+
+
+def utc_ts(year, month, day, hour=0, minute=0, second=0):
+    moment = datetime.datetime(
+        year, month, day, hour, minute, second, tzinfo=datetime.timezone.utc
+    )
+    return moment.timestamp()
+
+
+def table_info(conn, name):
+    return [tuple(row) for row in conn.execute("PRAGMA table_info(%s)" % name)]
+
+
+def table_names(conn):
+    return {
+        row[0]
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+
+
+def insert_batch(conn, batch_id, session_id, state, now, expires):
+    conn.execute(
+        """INSERT INTO review_batches (
+               batch_id, session_id, request_id, state, manifest_digest,
+               manifest_json, item_count, created, expires, closed
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (batch_id, session_id, "req-" + batch_id, state, "d" * 64, "{}", 1, now, expires, None),
+    )
+
+
+def insert_item(conn, batch_id, item_no, state, now, lease_expires=None):
+    launched = now if state == "LAUNCHED" else None
+    conn.execute(
+        """INSERT INTO review_items (
+               batch_id, item_no, repo, pr, base_sha, head_sha, input_dir,
+               input_digest, state, grant_id, tool_use_id, agent_id,
+               resolved_model, launched, lease_expires, finished, outcome
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            batch_id, item_no, "owner/name", 1, "a" * 40, "b" * 40, "/tmp/in",
+            "c" * 64, state, "grn-" + str(item_no), None, None, None,
+            launched, lease_expires, None, None,
+        ),
+    )
+
+
+def count_state(conn, table, state):
+    return conn.execute(
+        "SELECT COUNT(*) FROM %s WHERE state=?" % table, (state,)
+    ).fetchone()[0]
+
+
+def test_policy(suite):
+    loaded = lane.load_lane_policy(str(LANE_POLICY))
+    suite.check(
+        "P1",
+        "valid shipped file loads",
+        loaded is not None and loaded.get("schema_version") == 1,
+        "loaded=%s" % type(loaded).__name__,
+    )
+    suite.check(
+        "P1",
+        "shipped file has enabled false",
+        loaded is not None and loaded.get("enabled") is False,
+        "enabled=%s" % (None if loaded is None else loaded.get("enabled")),
+    )
+    suite.check(
+        "P1",
+        "shipped reviewer_tools is Read, Grep, Glob",
+        loaded is not None and set(loaded.get("reviewer_tools") or []) == {"Read", "Grep", "Glob"},
+        str(None if loaded is None else loaded.get("reviewer_tools")),
+    )
+
+    world = World()
+    try:
+        data = shipped_dict()
+        data["extra"] = True
+        path = world.root / "unknown.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P2", "unknown top-level key returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["limits"]["extra_limit"] = 1
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P2", "unknown limits key returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["unattended"]["bonus"] = 1
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P2", "unknown unattended key returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["reviewer_tools"] = ["Read"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P3", "wrong tool set (Read only) returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["reviewer_tools"] = ["Read", "Grep", "Glob", "Bash"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P3", "wrong tool set (extra Bash) returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["reviewer_tools"] = []
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P3", "empty reviewer_tools returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["reviewer_tools"] = ["Glob", "Read", "Grep"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "P3",
+            "permuted reviewer_tools still loads",
+            lane.load_lane_policy(str(path)) is not None,
+            "",
+        )
+
+        data = shipped_dict()
+        data["day_boundary"] = "local"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P4", "non-UTC day_boundary returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["unattended"]["max_reviews_per_session"] = 99
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "P5",
+            "unattended larger than attended returns None",
+            lane.load_lane_policy(str(path)) is None,
+            "",
+        )
+
+        real = world.root / "real-policy.json"
+        real.write_text(json.dumps(shipped_dict()), encoding="utf-8")
+        link = world.root / "policy-link.json"
+        os.symlink(str(real), str(link))
+        suite.check("P6", "symlink policy returns None", lane.load_lane_policy(str(link)) is None, "")
+
+        huge = world.root / "huge.json"
+        huge.write_bytes(b"{" + b"x" * 65536 + b"}")
+        suite.check(
+            "P7",
+            "oversize file returns None",
+            huge.stat().st_size > 65536 and lane.load_lane_policy(str(huge)) is None,
+            "size=%s" % huge.stat().st_size,
+        )
+
+        missing = world.root / "no-such-policy.json"
+        suite.check("P8", "missing file returns None", lane.load_lane_policy(str(missing)) is None, "")
+
+        directory = world.root / "policy-dir"
+        directory.mkdir()
+        suite.check("P8", "directory path returns None", lane.load_lane_policy(str(directory)) is None, "")
+
+        data = shipped_dict()
+        data["enabled"] = 1
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P9", "non-bool enabled returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        data = shipped_dict()
+        data["schema_version"] = 2
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check("P9", "schema_version != 1 returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        path.write_text("{", encoding="utf-8")
+        suite.check("P9", "invalid JSON returns None", lane.load_lane_policy(str(path)) is None, "")
+
+        suite.check(
+            "P10",
+            "load_lane_policy never raises",
+            lane.load_lane_policy(None) is not None or lane.load_lane_policy(None) is None,
+            "",
+        )
+        defaulted = lane.load_lane_policy()
+        suite.check(
+            "P10",
+            "default path loads the HOME copy",
+            defaulted is not None and defaulted.get("enabled") is False,
+            "enabled=%s" % (None if defaulted is None else defaulted.get("enabled")),
+        )
+    finally:
+        world.close()
+
+
+def test_effective_limits(suite):
+    policy = shipped_dict()
+    attended = lane.effective_lane_limits(policy)
+    suite.check(
+        "E1",
+        "attended limits keep shipped session and concurrency values",
+        attended["max_reviews_per_session"] == 4
+        and attended["max_concurrent_reviewers_per_session"] == 2
+        and attended["max_batches_per_session"] == 2
+        and attended["max_reviews_per_day"] == 12,
+        str(attended),
+    )
+    old = os.environ.get("CLAUDE_ROUTING_UNATTENDED")
+    os.environ["CLAUDE_ROUTING_UNATTENDED"] = "1"
+    try:
+        tight = lane.effective_lane_limits(policy)
+    finally:
+        if old is None:
+            os.environ.pop("CLAUDE_ROUTING_UNATTENDED", None)
+        else:
+            os.environ["CLAUDE_ROUTING_UNATTENDED"] = old
+    suite.check(
+        "E1",
+        "unattended lowers only the named limits",
+        tight["max_reviews_per_session"] == 2
+        and tight["max_concurrent_reviewers_per_session"] == 1
+        and tight["max_batches_per_session"] == 1
+        and tight["max_reviews_per_day"] == 12
+        and tight["review_lease_seconds"] == 1800,
+        str(tight),
+    )
+    os.environ["CLAUDE_ROUTING_UNATTENDED"] = "0"
+    try:
+        ignored = lane.effective_lane_limits(policy)
+    finally:
+        os.environ.pop("CLAUDE_ROUTING_UNATTENDED", None)
+    suite.check(
+        "E1",
+        "unattended env other than 1 does not lower",
+        ignored["max_reviews_per_session"] == 4,
+        str(ignored),
+    )
+
+
+def test_lane_active(suite):
+    world = World()
+    try:
+        global_policy = arb.load_policy()
+        lane_off = shipped_dict()
+        ok, reason = lane.lane_active(lane_off, global_policy)
+        suite.check(
+            "A1",
+            "lane_active false when lane disabled",
+            ok is False and reason == "lane_disabled",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        ok, reason = lane.lane_active(enabled_policy(), None)
+        suite.check(
+            "A1",
+            "lane_active false when global policy missing",
+            ok is False and reason == "global_policy_missing",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        disabled_global = dict(global_policy)
+        disabled_global["enabled"] = False
+        ok, reason = lane.lane_active(enabled_policy(), disabled_global)
+        suite.check(
+            "A1",
+            "lane_active false when global disabled",
+            ok is False and reason == "global_disabled",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        os.environ["CLAUDE_ROUTING_MODE"] = "strict"
+        try:
+            ok, reason = lane.lane_active(enabled_policy(), global_policy)
+        finally:
+            os.environ.pop("CLAUDE_ROUTING_MODE", None)
+        suite.check(
+            "A1",
+            "lane_active false in strict mode",
+            ok is False and reason == "strict_mode",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        arb.write_switch("disabled")
+        ok, reason = lane.lane_active(enabled_policy(), global_policy)
+        arb.write_switch("active")
+        suite.check(
+            "A1",
+            "lane_active false when switch disabled",
+            ok is False and reason == "switch_disabled",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        ok, reason = lane.lane_active(enabled_policy(), global_policy)
+        suite.check(
+            "A1",
+            "lane_active true only when all on",
+            ok is True and reason == "active",
+            "ok=%s reason=%s global_enabled=%s switch=%s" % (
+                ok, reason, global_policy.get("enabled") if global_policy else None, arb.read_switch(),
+            ),
+        )
+    finally:
+        world.close()
+
+
+def test_schema(suite):
+    world = World()
+    try:
+        v2 = None
+        lane_tables = {
+            "review_batches",
+            "review_items",
+            "review_budget",
+            "review_pending_stop",
+        }
+        with arb._db() as conn:
+            before_names = table_names(conn)
+            before_info = {name: table_info(conn, name) for name in before_names}
+            v2 = set(before_names)
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+            after_first = table_names(conn)
+            after_info = {name: table_info(conn, name) for name in before_names}
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+            after_second = table_names(conn)
+            indexes = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'review_%'"
+                )
+            }
+            batch_cols = [row[1] for row in table_info(conn, "review_batches")]
+            item_cols = [row[1] for row in table_info(conn, "review_items")]
+            budget_cols = [row[1] for row in table_info(conn, "review_budget")]
+            stop_cols = [row[1] for row in table_info(conn, "review_pending_stop")]
+
+        suite.check(
+            "S1",
+            "existing v2 tables were present before lane schema",
+            {"requests", "grants", "events", "plans", "stages"}.issubset(v2),
+            "tables=%s" % sorted(v2),
+        )
+        suite.check(
+            "S1",
+            "existing tables untouched (PRAGMA table_info)",
+            before_info == after_info,
+            "",
+        )
+        suite.check(
+            "S1",
+            "lane tables created",
+            lane_tables.issubset(after_first),
+            "have=%s" % sorted(after_first),
+        )
+        suite.check(
+            "S1",
+            "ensure_lane_schema is idempotent",
+            after_first == after_second and after_info == {
+                name: table_info_name for name, table_info_name in after_info.items()
+            },
+            "",
+        )
+        suite.check(
+            "S1",
+            "lane indexes exist",
+            indexes >= {
+                "review_budget_utc_day_state",
+                "review_budget_session_state",
+                "review_items_agent_id",
+                "review_items_tool_use_id",
+            },
+            "indexes=%s" % sorted(indexes),
+        )
+        suite.check(
+            "S1",
+            "review_batches columns match the spec",
+            batch_cols == [
+                "batch_id", "session_id", "request_id", "state", "manifest_digest",
+                "manifest_json", "item_count", "created", "expires", "closed",
+            ],
+            str(batch_cols),
+        )
+        suite.check(
+            "S1",
+            "review_items columns match the spec",
+            item_cols == [
+                "batch_id", "item_no", "repo", "pr", "base_sha", "head_sha",
+                "input_dir", "input_digest", "state", "grant_id", "tool_use_id",
+                "agent_id", "resolved_model", "launched", "lease_expires",
+                "finished", "outcome",
+            ],
+            str(item_cols),
+        )
+        suite.check(
+            "S1",
+            "review_budget and pending_stop columns match the spec",
+            budget_cols == [
+                "reservation_id", "utc_day", "session_id", "batch_id", "item_no",
+                "state", "created", "updated",
+            ]
+            and stop_cols == ["agent_id", "session_id", "agent_type", "ts", "payload_digest"],
+            "budget=%s stop=%s" % (budget_cols, stop_cols),
+        )
+    finally:
+        world.close()
+
+
+def test_accounting(suite):
+    policy = shipped_dict()
+    limits = lane.effective_lane_limits(policy)
+
+    world = World()
+    try:
+        now = utc_ts(2026, 12, 10, 12, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                tight = dict(limits)
+                tight["max_reviews_per_session"] = 2
+                reserved, rejected = lane.reserve(
+                    conn, tight, "sess-a", "batch-a", [1, 2, 3, 4], now
+                )
+                remaining = lane.budget_remaining(conn, tight, "sess-a", now)
+        suite.check(
+            "R27",
+            "session remainder 2 of a batch of 4 reserves 2 and rejects 2",
+            reserved == [1, 2] and rejected == [3, 4]
+            and remaining["session"] == 0,
+            "reserved=%s rejected=%s remaining=%s" % (reserved, rejected, remaining),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        day_now = utc_ts(2026, 12, 10, 15, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                cap = dict(limits)
+                cap["max_reviews_per_day"] = 3
+                cap["max_reviews_per_session"] = 10
+                reserved_b, rejected_b = lane.reserve(
+                    conn, cap, "sess-b", "batch-b", [1, 2], day_now
+                )
+                remaining_c = lane.budget_remaining(conn, cap, "sess-c", day_now)
+                reserved_c, rejected_c = lane.reserve(
+                    conn, cap, "sess-c", "batch-c", [1, 2], day_now
+                )
+                remaining_after = lane.budget_remaining(conn, cap, "sess-c", day_now)
+        suite.check(
+            "R27",
+            "daily cap is shared across two session ids",
+            reserved_b == [1, 2] and rejected_b == []
+            and remaining_c["day"] == 1
+            and reserved_c == [1] and rejected_c == [2]
+            and remaining_after["day"] == 0,
+            "b=%s/%s c_rem=%s c=%s/%s after=%s" % (
+                reserved_b, rejected_b, remaining_c, reserved_c, rejected_c, remaining_after,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        t_n = utc_ts(2026, 12, 10, 23, 59, 59)
+        t_next = utc_ts(2026, 12, 11, 0, 0, 1)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                roll = dict(limits)
+                roll["max_reviews_per_session"] = 10
+                reserved_n, _rejected_n = lane.reserve(
+                    conn, roll, "sess-roll", "batch-roll", [1, 2], t_n
+                )
+                remaining_n = lane.budget_remaining(conn, roll, "sess-roll", t_n)
+                remaining_next = lane.budget_remaining(conn, roll, "sess-other", t_next)
+                remaining_session_next = lane.budget_remaining(conn, roll, "sess-roll", t_next)
+        suite.check(
+            "R27",
+            "UTC rollover: day N 23:59:59Z reservations do not count on day N+1",
+            reserved_n == [1, 2]
+            and remaining_n["day"] == limits["max_reviews_per_day"] - 2
+            and remaining_next["day"] == limits["max_reviews_per_day"]
+            and remaining_session_next["session"] == roll["max_reviews_per_session"] - 2
+            and lane.utc_day(t_n) == "2026-12-10"
+            and lane.utc_day(t_next) == "2026-12-11",
+            "n=%s next_day=%s sess_next=%s" % (remaining_n, remaining_next, remaining_session_next),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        grant_now = utc_ts(2026, 12, 10, 10, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                insert_batch(conn, "batch-grant", "sess-grant", "APPROVED", grant_now, grant_now + 600)
+                insert_item(conn, "batch-grant", 1, "GRANTED", grant_now, lease_expires=grant_now + 10)
+                reserved_g, _ = lane.reserve(
+                    conn, limits, "sess-grant", "batch-grant", [1], grant_now
+                )
+                lane.sweep_lane(conn, policy, grant_now + 11)
+                item = conn.execute(
+                    "SELECT state FROM review_items WHERE batch_id=? AND item_no=?",
+                    ("batch-grant", 1),
+                ).fetchone()
+                budget = conn.execute(
+                    "SELECT state FROM review_budget WHERE batch_id=? AND item_no=?",
+                    ("batch-grant", 1),
+                ).fetchone()
+        suite.check(
+            "R27",
+            "expired unused grant releases its reservation",
+            reserved_g == [1]
+            and item["state"] == "GRANT_EXPIRED"
+            and budget["state"] == "RELEASED",
+            "item=%s budget=%s" % (None if item is None else item["state"], None if budget is None else budget["state"]),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        consume_now = utc_ts(2026, 12, 10, 11, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                reserved_x, _ = lane.reserve(
+                    conn, limits, "sess-x", "batch-x", [7], consume_now
+                )
+                consumed = lane.consume(conn, ("batch-x", 7), consume_now)
+                released = lane.release(conn, ("batch-x", 7), consume_now)
+                by_id = conn.execute(
+                    "SELECT reservation_id, state FROM review_budget WHERE batch_id=? AND item_no=?",
+                    ("batch-x", 7),
+                ).fetchone()
+                released_id = lane.release(conn, by_id["reservation_id"], consume_now)
+                consumed_again = lane.consume(conn, by_id["reservation_id"], consume_now)
+                events = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT event, detail_json FROM events WHERE event LIKE 'review_%' ORDER BY id"
+                    )
+                ]
+        names = [row["event"] for row in events]
+        details = [json.loads(row["detail_json"]) for row in events]
+        suite.check(
+            "R27",
+            "consumed never releases (no refund)",
+            reserved_x == [7]
+            and consumed is True
+            and released is False
+            and released_id is False
+            and consumed_again is False
+            and by_id["state"] == "CONSUMED",
+            "consumed=%s released=%s state=%s" % (consumed, released, None if by_id is None else by_id["state"]),
+        )
+        suite.check(
+            "R27",
+            "budget events carry lane pr-review and never prompt text",
+            "review_budget_reserved" in names
+            and "review_budget_consumed" in names
+            and all(item.get("lane") == "pr-review" for item in details)
+            and all("prompt" not in item for item in details),
+            "names=%s" % names,
+        )
+
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                before = conn.execute(
+                    "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-x' AND state='CONSUMED'"
+                ).fetchone()[0]
+        with arb._db() as conn:
+            after = conn.execute(
+                "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-x' AND state='CONSUMED'"
+            ).fetchone()[0]
+            remaining_reopen = None
+            with arb._Tx(conn):
+                remaining_reopen = lane.budget_remaining(conn, limits, "sess-x", consume_now)
+        suite.check(
+            "R27",
+            "counts survive closing and reopening the ledger",
+            before == 1 and after == 1 and remaining_reopen["session"] == limits["max_reviews_per_session"] - 1,
+            "before=%s after=%s remaining=%s" % (before, after, remaining_reopen),
+        )
+    finally:
+        world.close()
+
+
+def test_concurrency(suite):
+    world = World()
+    try:
+        policy = shipped_dict()
+        limits = dict(lane.effective_lane_limits(policy))
+        limits["max_reviews_per_session"] = 4
+        limits["max_reviews_per_day"] = 100
+        now = utc_ts(2026, 12, 10, 8, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+
+        counter = {"n": 0}
+        lock = threading.Lock()
+
+        def one_call(_index):
+            with lock:
+                counter["n"] += 1
+                item_no = counter["n"]
+            with arb._db() as conn:
+                with arb._Tx(conn):
+                    return lane.reserve(
+                        conn, limits, "sess-conc", "batch-conc", [item_no], now
+                    )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(one_call, range(6)))
+        reserved_total = sum(len(item[0]) for item in results)
+        rejected_total = sum(len(item[1]) for item in results)
+        with arb._db() as conn:
+            reserved_rows = conn.execute(
+                "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-conc' AND state='RESERVED'"
+            ).fetchone()[0]
+            other = conn.execute(
+                "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-conc' AND state!='RESERVED'"
+            ).fetchone()[0]
+        suite.check(
+            "C1",
+            "two threads x 3 reserve calls against session limit 4 yield exactly 4 RESERVED",
+            reserved_total == 4 and rejected_total == 2 and reserved_rows == 4 and other == 0,
+            "reserved=%s rejected=%s rows=%s other=%s results=%s" % (
+                reserved_total, rejected_total, reserved_rows, other, results,
+            ),
+        )
+    finally:
+        world.close()
+
+
+def test_sweep(suite):
+    world = World()
+    try:
+        policy = shipped_dict()
+        limits = lane.effective_lane_limits(policy)
+        now = utc_ts(2026, 12, 10, 16, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                insert_batch(conn, "b-req", "sess-sw", "REQUESTED", now - 1000, now - 1)
+                insert_batch(conn, "b-pend", "sess-sw", "JUDGE_PENDING", now - 1000, now - 1)
+                insert_batch(conn, "b-run", "sess-sw", "JUDGE_RUNNING", now - 1000, now - 1)
+                insert_batch(conn, "b-ok", "sess-sw", "APPROVED", now - 100, now + 600)
+                insert_item(conn, "b-ok", 1, "GRANTED", now, lease_expires=now - 1)
+                insert_item(conn, "b-ok", 2, "GRANTED", now, lease_expires=now + 60)
+                insert_item(conn, "b-ok", 3, "LAUNCHED", now, lease_expires=now - 1)
+                insert_item(conn, "b-ok", 4, "LAUNCHED", now, lease_expires=now + 60)
+                lane.reserve(conn, limits, "sess-sw", "b-ok", [1, 2, 3, 4], now)
+                lane.consume(conn, ("b-ok", 3), now)
+                lane.consume(conn, ("b-ok", 4), now)
+                conn.execute(
+                    """INSERT INTO review_pending_stop (agent_id, session_id, agent_type, ts, payload_digest)
+                       VALUES (?,?,?,?,?)""",
+                    ("a" + "1" * 16, "sess-sw", "opus-pr-reviewer", now - 2000, "old"),
+                )
+                conn.execute(
+                    """INSERT INTO review_pending_stop (agent_id, session_id, agent_type, ts, payload_digest)
+                       VALUES (?,?,?,?,?)""",
+                    ("a" + "2" * 16, "sess-sw", "opus-pr-reviewer", now - 10, "fresh"),
+                )
+                leases_before = lane.active_leases(conn, "sess-sw", now)
+                lane.sweep_lane(conn, policy, now)
+                leases_after = lane.active_leases(conn, "sess-sw", now)
+                batches = {
+                    row["batch_id"]: row["state"]
+                    for row in conn.execute("SELECT batch_id, state FROM review_batches")
+                }
+                items = {
+                    row["item_no"]: row["state"]
+                    for row in conn.execute(
+                        "SELECT item_no, state FROM review_items WHERE batch_id='b-ok'"
+                    )
+                }
+                budget = {
+                    row["item_no"]: row["state"]
+                    for row in conn.execute(
+                        "SELECT item_no, state FROM review_budget WHERE batch_id='b-ok'"
+                    )
+                }
+                stops = {
+                    row["agent_id"]: row["payload_digest"]
+                    for row in conn.execute("SELECT agent_id, payload_digest FROM review_pending_stop")
+                }
+                expired_events = [
+                    row["event"]
+                    for row in conn.execute(
+                        "SELECT event FROM events WHERE event IN ('review_grant_expired','review_lease_expired','review_batch_expired')"
+                    )
+                ]
+        suite.check(
+            "SW",
+            "REQUESTED and JUDGE_PENDING batches past expires become EXPIRED",
+            batches.get("b-req") == "EXPIRED" and batches.get("b-pend") == "EXPIRED",
+            str(batches),
+        )
+        suite.check(
+            "SW",
+            "JUDGE_RUNNING and live APPROVED batches are not expired",
+            batches.get("b-run") == "JUDGE_RUNNING" and batches.get("b-ok") == "APPROVED",
+            str(batches),
+        )
+        suite.check(
+            "SW",
+            "GRANTED past grant TTL becomes GRANT_EXPIRED; live grant stays",
+            items.get(1) == "GRANT_EXPIRED" and items.get(2) == "GRANTED",
+            str(items),
+        )
+        suite.check(
+            "SW",
+            "LAUNCHED past lease_expires becomes LEASE_EXPIRED; live lease stays",
+            items.get(3) == "LEASE_EXPIRED" and items.get(4) == "LAUNCHED",
+            str(items),
+        )
+        suite.check(
+            "SW",
+            "expired unused grant releases; consumed leases are not refunded",
+            budget.get(1) == "RELEASED"
+            and budget.get(2) == "RESERVED"
+            and budget.get(3) == "CONSUMED"
+            and budget.get(4) == "CONSUMED",
+            str(budget),
+        )
+        suite.check(
+            "SW",
+            "active_leases counts only live LAUNCHED rows",
+            leases_before == 1 and leases_after == 1,
+            "before=%s after=%s" % (leases_before, leases_after),
+        )
+        suite.check(
+            "SW",
+            "pending_stop older than review_lease_seconds is deleted",
+            "a" + "1" * 16 not in stops and stops.get("a" + "2" * 16) == "fresh",
+            str(stops),
+        )
+        suite.check(
+            "SW",
+            "sweep writes grant, lease and batch expiry events",
+            "review_grant_expired" in expired_events
+            and "review_lease_expired" in expired_events
+            and "review_batch_expired" in expired_events,
+            str(expired_events),
+        )
+    finally:
+        world.close()
+
+
+def main():
+    suite = Suite()
+    test_policy(suite)
+    test_effective_limits(suite)
+    test_lane_active(suite)
+    test_schema(suite)
+    test_accounting(suite)
+    test_concurrency(suite)
+    test_sweep(suite)
+    print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
+    if suite.failures:
+        print("Failures:")
+        for item in suite.failures:
+            print("  %s" % item)
+    return 0 if suite.failed == 0 and suite.passed > 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

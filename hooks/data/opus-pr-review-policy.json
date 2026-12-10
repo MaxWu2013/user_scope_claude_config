@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "reviewer_agent_type": "opus-pr-reviewer",
+  "sonnet_reviewer_agent_type": "sonnet-pr-reviewer",
+  "accepted_opus_models": ["claude-opus-5-5"],
+  "limits": {
+    "max_concurrent_reviewers_per_session": 2,
+    "max_items_per_batch": 4,
+    "max_batches_per_session": 2,
+    "max_batch_judgments_per_session": 2,
+    "max_reviews_per_session": 4,
+    "max_reviews_per_day": 12,
+    "batch_pending_ttl_seconds": 600,
+    "review_grant_ttl_seconds": 1800,
+    "review_lease_seconds": 1800
+  },
+  "unattended": {
+    "max_concurrent_reviewers_per_session": 1,
+    "max_reviews_per_session": 2,
+    "max_batches_per_session": 1
+  },
+  "reviewer_tools": ["Read", "Grep", "Glob"],
+  "day_boundary": "UTC",
+  "require_head_sha": true,
+  "require_base_sha": true,
+  "require_input_digest": true,
+  "allow_background": true
+}
