@@ -21,7 +21,8 @@ sys.dont_write_bytecode = True
 _CODE = (
     "Code goes only through ~/.claude/hooks/bin/cursor-run new <task>, "
     "then write the spec at the printed path, "
-    "then ~/.claude/hooks/bin/cursor-run <path>."
+    "then ~/.claude/hooks/bin/cursor-run <path>. "
+    "With --impl <impl.md>, the spec goes to SharedPlan/ImplementPlan/<feature>/<plan>/specs/ in the vault."
 )
 _STATE = "Specs, memory and plans belong to the main session."
 _DOC_STRICT = "Document edits go to the file-writer subagent."

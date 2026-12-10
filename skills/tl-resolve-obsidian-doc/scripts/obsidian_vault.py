@@ -84,6 +84,17 @@ def emit(payload: dict[str, Any]) -> None:
     sys.stdout.write("\n")
 
 
+def vault_root(vault: str = DEFAULT_VAULT) -> str:
+    """Expand and resolve a vault path. No I/O besides realpath, no git, no writes."""
+    return os.path.realpath(os.path.expanduser(vault))
+
+
+def do_root(vault: str, vault_name: str) -> tuple[dict[str, Any], int]:
+    if not os.path.isdir(vault):
+        return {"status": "error", "error": "vault not found", "vault": vault}, 1
+    return {"status": "ok", "vault": vault, "vault_name": vault_name}, 0
+
+
 def nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
@@ -2155,6 +2166,8 @@ def build_parser() -> JsonArgumentParser:
     parser.add_argument("--vault-name", default=None, help="vault name (default: basename of --vault)")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    sub.add_parser("root", help="print the resolved vault path without refreshing")
+
     sub.add_parser("refresh", help="fast-forward the vault to upstream when that is safe")
 
     resolve = sub.add_parser("resolve", help="resolve one note reference")
@@ -2199,8 +2212,13 @@ def build_parser() -> JsonArgumentParser:
 def dispatch(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    vault = os.path.realpath(os.path.expanduser(args.vault))
+    vault = vault_root(args.vault)
     vault_name = args.vault_name or os.path.basename(vault) or "Obsidian_doc"
+    if args.command == "root":
+        payload, code = do_root(vault, vault_name)
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False))
+        sys.stdout.write("\n")
+        return code
     if args.command == "refresh":
         payload, code = do_refresh(vault)
     elif args.command == "resolve":

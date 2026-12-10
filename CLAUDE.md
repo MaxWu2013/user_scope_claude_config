@@ -33,9 +33,14 @@ Skip both for skills made by someone else.
 ## Code changes
 
 For code implementation, run ~/.claude/hooks/bin/cursor-run new <task> to get a
-spec path under /tmp/<repo>/<date-time>/specs/, write the approved task spec there,
-then invoke ~/.claude/hooks/bin/cursor-run <printed path>; cursor-run is a Bash
-executable, not a subagent. Never put specs in .claude/specs and never call
+spec path, write the approved task spec there, then invoke
+~/.claude/hooks/bin/cursor-run <printed path>; cursor-run is a Bash executable,
+not a subagent. Without options the spec goes under /tmp/<repo>/<date-time>/specs/.
+When the work belongs to a plan tracked by wf-track-plan-implementation, use
+cursor-run new <task> --impl <path to .impl.md> (absolute or vault-relative): the
+spec then goes to SharedPlan/ImplementPlan/<feature>/<plan>/specs/<ts>-<task>.md
+in the vault (path from the tl-resolve-obsidian-doc `root` command), with its
+.result.json next to it. Never put specs in .claude/specs and never call
 cursor-agent -p directly.
 
 ## Opus arbitration

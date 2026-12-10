@@ -122,6 +122,8 @@ def _env(home, proj, tmp_root, agent, **extra):
     env["CURSOR_RUN_AGENT_BIN"] = str(agent)
     env.pop("SUB_AGENTS_DIR", None)
     env.pop("CURSOR_RUN_TIMEOUT", None)
+    env.pop("CURSOR_RUN_VAULT_HELPER", None)
+    env.pop("OBSIDIAN_VAULT", None)
     env.update(extra)
     return env
 
@@ -679,6 +681,908 @@ def test_t9(suite: Suite):
         _rm(root)
 
 
+def _write_vault_helper(
+    path,
+    payload=None,
+    *,
+    exit_code=0,
+    stdout=None,
+    marker=None,
+    root=None,
+    root_exit=None,
+    root_stdout=None,
+):
+    """Fake helper that switches on argv[1] (`refresh` vs `root`)."""
+    lines = ["#!/usr/bin/env python3\n", "import json, sys\n"]
+    lines.append("cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n")
+    if marker is not None:
+        lines.append(
+            "open(%r, 'a', encoding='utf-8').write(cmd + '\\n')\n" % str(marker)
+        )
+    refresh_exit = exit_code
+    root_exit_code = exit_code if root_exit is None else root_exit
+    lines.append("if cmd == 'root':\n")
+    if root_stdout is not None:
+        lines.append("    print(%r)\n" % root_stdout)
+    elif root is not None:
+        lines.append("    print(json.dumps(%r))\n" % root)
+    elif stdout is not None:
+        lines.append("    print(%r)\n" % stdout)
+    else:
+        lines.append("    print(json.dumps(%r))\n" % payload)
+    lines.append("    raise SystemExit(%d)\n" % root_exit_code)
+    lines.append("if cmd == 'refresh':\n")
+    if stdout is not None:
+        lines.append("    print(%r)\n" % stdout)
+    else:
+        lines.append("    print(json.dumps(%r))\n" % payload)
+    lines.append("    raise SystemExit(%d)\n" % refresh_exit)
+    lines.append("raise SystemExit(99)\n")
+    path.write_text("".join(lines), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _helper_extra(helper):
+    return {"CURSOR_RUN_VAULT_HELPER": str(helper)}
+
+
+def _tmp_run_dirs(tmp_root: Path, proj: Path):
+    repo = tmp_root / proj.name
+    if not repo.is_dir():
+        return []
+    return [p for p in repo.iterdir() if p.is_dir()]
+
+
+def _impl_world(root: Path, slug="my-feature", plan="my-plan"):
+    home, proj, tmp_root, agent = _world(root)
+    vault = root / "vault"
+    feature = vault / "SharedPlan" / "ImplementPlan" / slug
+    feature.mkdir(parents=True)
+    impl = feature / f"{plan}.impl.md"
+    impl.write_text("# impl\n", encoding="utf-8")
+    for path in (vault, vault / "SharedPlan", vault / "SharedPlan" / "ImplementPlan", feature):
+        os.chmod(path, 0o755)
+    helper = _write_vault_helper(
+        root / "vault-helper.py",
+        {"status": "ok", "vault": str(vault)},
+        root={"status": "ok", "vault": str(vault), "vault_name": vault.name},
+    )
+    return home, proj, tmp_root, agent, vault, feature, impl, plan, helper
+
+
+def _paths_env(proj, tmp_root, helper=None):
+    keys = (
+        "CLAUDE_PROJECT_DIR",
+        "CURSOR_RUN_TMP_ROOT",
+        "OBSIDIAN_VAULT",
+        "CURSOR_RUN_VAULT_HELPER",
+    )
+    old = {key: os.environ.get(key) for key in keys}
+    os.environ["CLAUDE_PROJECT_DIR"] = str(proj)
+    os.environ["CURSOR_RUN_TMP_ROOT"] = str(tmp_root)
+    os.environ.pop("OBSIDIAN_VAULT", None)
+    _paths._SKILL_VAULT_ROOT_CACHE.clear()
+    if helper is not None:
+        os.environ["CURSOR_RUN_VAULT_HELPER"] = str(helper)
+    else:
+        os.environ.pop("CURSOR_RUN_VAULT_HELPER", None)
+    return old
+
+
+def _paths_env_restore(old):
+    for key, value in old.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def _vault_ts(spec: str) -> str:
+    return os.path.basename(spec)[:22]
+
+
+def test_t10(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t10-")))
+    try:
+        home, proj, tmp_root, agent, vault, feature, impl, plan, helper = _impl_world(root)
+        slug = feature.name
+        extra = _helper_extra(helper)
+        rel_impl = f"SharedPlan/ImplementPlan/{slug}/{plan}.impl.md"
+        impl_abs = str(impl)
+        before = impl.read_bytes()
+        shape = re.compile(
+            rf"^{re.escape(str(vault))}/SharedPlan/ImplementPlan/{re.escape(slug)}/"
+            rf"{re.escape(plan)}/specs/\d{{8}}-\d{{6}}-\d{{6}}-task\.md$"
+        )
+        for number, args in (
+            ("T10a", ["new", "task", "--impl", impl_abs]),
+            ("T10b", ["new", "--impl", impl_abs, "task"]),
+            ("T10c", ["new", "task", "--impl", rel_impl]),
+            ("T10d", ["new", "--impl", rel_impl, "task"]),
+        ):
+            completed = _run(home, proj, tmp_root, agent, args, **extra)
+            spec = completed.stdout.strip()
+            path = Path(spec)
+            ts = _vault_ts(spec) if spec else ""
+            run_dir = tmp_root / proj.name / ts
+            run_json_path = run_dir / "run.json"
+            try:
+                run_json = json.loads(run_json_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                run_json = {"_error": str(exc)}
+            suite.check(
+                number,
+                f"new {' '.join(args[1:])} prints vault spec and writes run.json",
+                completed.returncode == 0
+                and completed.stderr == ""
+                and completed.stdout == spec + "\n"
+                and shape.fullmatch(spec) is not None
+                and TS_RE.fullmatch(ts) is not None
+                and not path.exists()
+                and path.parent.is_dir()
+                and path.parent.parent.is_dir()
+                and path.parent.name == "specs"
+                and path.parent.parent.name == plan
+                and not (run_dir / "specs").exists()
+                and run_json_path.is_file()
+                and _mode(run_dir) == 0o700
+                and _mode(run_json_path) == 0o600
+                and _mode(path.parent) == 0o755
+                and _mode(path.parent.parent) == 0o755
+                and run_json.get("project") == str(proj)
+                and run_json.get("repo_name") == proj.name
+                and run_json.get("task") == "task"
+                and run_json.get("feature") == slug
+                and run_json.get("plan") == plan
+                and run_json.get("impl") == rel_impl
+                and run_json.get("spec") == (
+                    f"SharedPlan/ImplementPlan/{slug}/{plan}/specs/{ts}-task.md"
+                )
+                and "vault" not in run_json
+                and not os.path.isabs(run_json.get("impl") or "")
+                and not os.path.isabs(run_json.get("spec") or "")
+                and impl.read_bytes() == before,
+                f"exit={completed.returncode} stdout={completed.stdout!r} stderr={completed.stderr!r} "
+                f"json={run_json!r} exists={path.exists()} tmp_specs={(run_dir / 'specs').exists()}",
+            )
+    finally:
+        _rm(root)
+
+
+def test_t11(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t11-")))
+    try:
+        home, proj, tmp_root, agent, vault, feature, impl, plan, helper = _impl_world(root)
+        extra = _helper_extra(helper)
+        impl_abs = str(impl)
+
+        missing_path = str(
+            vault / "SharedPlan" / "ImplementPlan" / "no-such-feature" / "x.impl.md"
+        )
+        missing = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", missing_path], **extra,
+        )
+        try:
+            payload = _json(missing.stdout)
+        except Exception as exc:
+            payload = {"_error": str(exc), "_stdout": missing.stdout}
+        suite.check(
+            "T11",
+            "missing impl file -> bad_input",
+            missing.returncode == 2
+            and payload.get("status") == "bad_input"
+            and payload.get("error") == f"impl file not found: {missing_path}",
+            f"exit={missing.returncode} payload={payload!r} stderr={missing.stderr!r}",
+        )
+
+        outside = root / "other.impl.md"
+        outside.write_text("# no\n", encoding="utf-8")
+        not_under = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(outside)], **extra,
+        )
+        try:
+            not_under_payload = _json(not_under.stdout)
+        except Exception as exc:
+            not_under_payload = {"_error": str(exc), "_stdout": not_under.stdout}
+        suite.check(
+            "T11",
+            "absolute --impl outside the returned vault -> bad_input",
+            not_under.returncode == 2
+            and not_under_payload.get("status") == "bad_input"
+            and not_under_payload.get("error") == "impl is not in the vault",
+            f"exit={not_under.returncode} payload={not_under_payload!r} stderr={not_under.stderr!r}",
+        )
+
+        aside = root / "aside.impl.md"
+        os.rename(impl, aside)
+        impl.symlink_to(aside)
+        linked = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **extra,
+        )
+        try:
+            linked_status = _json(linked.stdout).get("status")
+        except Exception as exc:
+            linked_status = f"unparsed:{exc}"
+        suite.check(
+            "T11",
+            "impl is a symlink -> rejected",
+            linked.returncode == 2 and linked_status == "bad_input",
+            f"exit={linked.returncode} stdout={linked.stdout!r} stderr={linked.stderr!r}",
+        )
+        impl.unlink()
+        os.rename(aside, impl)
+
+        plan_dir = feature / plan
+        real_plan = root / "plan-real"
+        real_plan.mkdir()
+        os.chmod(real_plan, 0o755)
+        plan_dir.symlink_to(real_plan, target_is_directory=True)
+        plan_linked = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **extra,
+        )
+        try:
+            plan_status = _json(plan_linked.stdout).get("status")
+        except Exception as exc:
+            plan_status = f"unparsed:{exc}"
+        suite.check(
+            "T11",
+            "plan folder is a symlink -> rejected",
+            plan_linked.returncode == 2 and plan_status == "bad_input",
+            f"exit={plan_linked.returncode} stdout={plan_linked.stdout!r} stderr={plan_linked.stderr!r}",
+        )
+        plan_dir.unlink()
+
+        for args, label in (
+            (["new", "task", "--feature", feature.name], "task then --feature"),
+            (["new", "--feature", feature.name, "task"], "--feature then task"),
+        ):
+            refused = _run(home, proj, tmp_root, agent, args, **extra)
+            try:
+                refused_payload = _json(refused.stdout)
+            except Exception as exc:
+                refused_payload = {"_error": str(exc), "_stdout": refused.stdout}
+            error = refused_payload.get("error") or ""
+            suite.check(
+                "T11",
+                f"--feature rejected ({label})",
+                refused.returncode == 2
+                and refused_payload.get("status") == "bad_input"
+                and "--impl" in error
+                and "[--impl <impl.md>]" in error,
+                f"exit={refused.returncode} payload={refused_payload!r} stderr={refused.stderr!r}",
+            )
+
+        cjk_root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t11-cjk-")))
+        try:
+            cjk_home, cjk_proj, cjk_tmp, cjk_agent, cjk_vault, _cjk_feature, cjk_impl, cjk_plan, cjk_helper = (
+                _impl_world(cjk_root, slug="pz-地区榜", plan="my-plan")
+            )
+            cjk_extra = _helper_extra(cjk_helper)
+            accepted = _run(
+                cjk_home, cjk_proj, cjk_tmp, cjk_agent,
+                ["new", "task", "--impl", str(cjk_impl)], **cjk_extra,
+            )
+            cjk_spec = accepted.stdout.strip()
+            suite.check(
+                "T11",
+                "non-ASCII feature name pz-地区榜 accepted",
+                accepted.returncode == 0
+                and accepted.stderr == ""
+                and "/pz-地区榜/" in cjk_spec
+                and f"/{cjk_plan}/specs/" in cjk_spec
+                and cjk_spec.startswith(str(cjk_vault) + "/"),
+                f"exit={accepted.returncode} stdout={accepted.stdout!r} stderr={accepted.stderr!r}",
+            )
+        finally:
+            _rm(cjk_root)
+    finally:
+        _rm(root)
+
+
+def test_t12(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t12-")))
+    try:
+        home, proj, tmp_root, agent, vault, feature, impl, plan, helper = _impl_world(root)
+        slug = feature.name
+        extra = _helper_extra(helper)
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **extra,
+        )
+        spec = completed.stdout.strip()
+        Path(spec).write_text("# task\n", encoding="utf-8")
+        ts = _vault_ts(spec)
+        run_json_path = tmp_root / proj.name / ts / "run.json"
+        saved = json.loads(run_json_path.read_text(encoding="utf-8"))
+        slug = feature.name
+        impl_rel = f"SharedPlan/ImplementPlan/{slug}/{plan}.impl.md"
+        spec_rel = f"SharedPlan/ImplementPlan/{slug}/{plan}/specs/{ts}-task.md"
+        plan_dir = feature / plan
+        specs = plan_dir / "specs"
+        old = _paths_env(proj, tmp_root, helper)
+        try:
+            ok = _paths.accept_run_spec(spec, str(proj), require_file=True)
+            suite.check(
+                "T12",
+                "accept_run_spec accepts a valid vault spec",
+                completed.returncode == 0 and ok is None,
+                f"new={completed.returncode} accept={ok!r} stdout={completed.stdout!r}",
+            )
+
+            old_layout = feature / "specs"
+            old_layout.mkdir()
+            os.chmod(old_layout, 0o755)
+            old_path = str(old_layout / f"{ts}-task.md")
+            Path(old_path).write_text("# old\n", encoding="utf-8")
+            suite.check(
+                "T12",
+                "reject old <feature>/specs/ layout",
+                _paths.accept_run_spec(old_path, str(proj), require_file=True)
+                == "spec is outside the tmp run root",
+                _paths.accept_run_spec(old_path, str(proj), require_file=True),
+            )
+
+            wrong_ts = str(specs / "20261301-010101-000001-task.md")
+            suite.check(
+                "T12",
+                "reject wrong ts",
+                _paths.accept_run_spec(wrong_ts, str(proj), require_file=False)
+                == "spec path is not a vault run spec",
+                _paths.accept_run_spec(wrong_ts, str(proj), require_file=False),
+            )
+
+            wrong_task = str(specs / f"{ts}-Nope.md")
+            Path(wrong_task).write_text("# no\n", encoding="utf-8")
+            suite.check(
+                "T12",
+                "reject wrong task name",
+                _paths.accept_run_spec(wrong_task, str(proj), require_file=True)
+                == "spec path is not a vault run spec",
+                _paths.accept_run_spec(wrong_task, str(proj), require_file=True),
+            )
+
+            impl.unlink()
+            suite.check(
+                "T12",
+                "reject when impl file deleted after new",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "impl file not found: " + str(impl),
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            impl.write_text("# impl\n", encoding="utf-8")
+
+            saved["plan"] = "other-plan"
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject run.json plan mismatch",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json plan does not match",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["plan"] = plan
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["impl"] = impl_rel + ".x"
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject run.json impl mismatch",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json impl does not match",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["impl"] = impl_rel
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["project"] = str(root / "elsewhere" / proj.name)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject run.json project mismatch",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json project does not match",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["project"] = str(proj)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["feature"] = "other-feature"
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject run.json feature mismatch",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json feature does not match",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["feature"] = slug
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["spec"] = spec_rel + ".x"
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject run.json spec mismatch",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json spec does not match",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["spec"] = spec_rel
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["vault"] = str(vault)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject old-format run.json that still has a vault key",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json is not valid",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved.pop("vault", None)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+
+            saved["impl"] = str(impl)
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject old-format run.json with absolute impl",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json is not valid",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["impl"] = impl_rel
+            saved["spec"] = spec
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "reject old-format run.json with absolute spec",
+                _paths.accept_run_spec(spec, str(proj), require_file=True)
+                == "run.json is not valid",
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+            saved["spec"] = spec_rel
+            run_json_path.write_text(json.dumps(saved) + "\n", encoding="utf-8")
+            os.chmod(run_json_path, 0o600)
+            suite.check(
+                "T12",
+                "accept run.json with relative impl/spec and no vault key",
+                _paths.accept_run_spec(spec, str(proj), require_file=True) is None
+                and saved.get("impl") == impl_rel
+                and saved.get("spec") == spec_rel
+                and "vault" not in saved,
+                _paths.accept_run_spec(spec, str(proj), require_file=True),
+            )
+        finally:
+            _paths_env_restore(old)
+    finally:
+        _rm(root)
+
+
+def test_t13(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t13-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, helper = _impl_world(root)
+        extra = _helper_extra(helper)
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **extra,
+        )
+        spec = completed.stdout.strip()
+        old = _paths_env(proj, tmp_root, helper)
+        try:
+            is_spec = _paths.is_spec(spec, str(proj))
+            classified = _paths.classify_write_target("Write", {"file_path": spec})
+            suite.check(
+                "T13",
+                "is_spec True for a not-yet-written vault spec; classify is state",
+                completed.returncode == 0
+                and not Path(spec).exists()
+                and is_spec is True
+                and classified == "state",
+                f"new={completed.returncode} exists={Path(spec).exists()} "
+                f"is_spec={is_spec} class={classified} stdout={completed.stdout!r}",
+            )
+        finally:
+            _paths_env_restore(old)
+    finally:
+        _rm(root)
+
+
+def test_t14(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t14-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, helper = _impl_world(root)
+        extra = _helper_extra(helper)
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **extra,
+        )
+        spec = completed.stdout.strip()
+        Path(spec).write_text("# task\nDo the thing.\n", encoding="utf-8")
+        ran = _run(home, proj, tmp_root, agent, [spec], **extra)
+        try:
+            payload = _json(ran.stdout)
+        except Exception as exc:
+            payload = {"_error": str(exc), "_stdout": ran.stdout}
+        ts = _vault_ts(spec)
+        run_dir = tmp_root / proj.name / ts
+        log_path = run_dir / "task.log"
+        result_path = Path(spec.removesuffix(".md") + ".result.json")
+        vault_log = Path(spec.removesuffix(".md") + ".log")
+        suite.check(
+            "T14",
+            "cmd_run writes log under tmp run dir and result.json next to vault spec",
+            completed.returncode == 0
+            and ran.returncode == 0
+            and payload.get("status") == "ok"
+            and payload.get("run_dir") == str(run_dir)
+            and payload.get("log") == str(log_path)
+            and payload.get("spec") == spec
+            and payload.get("project") == str(proj)
+            and log_path.is_file()
+            and result_path.is_file()
+            and not vault_log.exists()
+            and _mode(log_path) == 0o600
+            and _mode(result_path) == 0o600
+            and "agent-ok" in log_path.read_text(encoding="utf-8"),
+            f"new={completed.returncode} exit={ran.returncode} payload={payload!r} "
+            f"log={log_path.is_file()} result={result_path.is_file()} "
+            f"vault_log={vault_log.exists()} stderr={ran.stderr!r}",
+        )
+    finally:
+        _rm(root)
+
+
+def test_t15(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t15-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, _helper = _impl_world(root)
+        impl_abs = str(impl)
+
+        dirty = root / "dirty-helper.py"
+        _write_vault_helper(
+            dirty, {"status": "error", "error": "dirty"}, exit_code=1,
+        )
+        dirty_run = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **_helper_extra(dirty),
+        )
+        try:
+            dirty_payload = _json(dirty_run.stdout)
+        except Exception as exc:
+            dirty_payload = {"_error": str(exc), "_stdout": dirty_run.stdout}
+        suite.check(
+            "T15",
+            "helper exit 1 -> bad_input, no tmp run dir, refresh JSON kept",
+            dirty_run.returncode == 2
+            and dirty_payload.get("status") == "bad_input"
+            and isinstance(dirty_payload.get("error"), str)
+            and dirty_payload.get("error").startswith("vault refresh failed:")
+            and dirty_payload.get("refresh") == {"status": "error", "error": "dirty"}
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={dirty_run.returncode} payload={dirty_payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={dirty_run.stderr!r}",
+        )
+
+        non_json = root / "nonjson-helper.py"
+        _write_vault_helper(non_json, stdout="not-json")
+        non_json_run = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **_helper_extra(non_json),
+        )
+        try:
+            non_json_payload = _json(non_json_run.stdout)
+        except Exception as exc:
+            non_json_payload = {"_error": str(exc), "_stdout": non_json_run.stdout}
+        suite.check(
+            "T15",
+            "helper non-JSON stdout -> bad_input, refresh null, no tmp run dir",
+            non_json_run.returncode == 2
+            and non_json_payload.get("status") == "bad_input"
+            and isinstance(non_json_payload.get("error"), str)
+            and non_json_payload.get("error").startswith("vault refresh failed:")
+            and non_json_payload.get("refresh") is None
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={non_json_run.returncode} payload={non_json_payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={non_json_run.stderr!r}",
+        )
+
+        relative = root / "relative-helper.py"
+        _write_vault_helper(relative, {"status": "ok", "vault": "relative/vault"})
+        relative_run = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **_helper_extra(relative),
+        )
+        try:
+            relative_payload = _json(relative_run.stdout)
+        except Exception as exc:
+            relative_payload = {"_error": str(exc), "_stdout": relative_run.stdout}
+        suite.check(
+            "T15",
+            "helper relative vault -> bad_input, no tmp run dir",
+            relative_run.returncode == 2
+            and relative_payload.get("status") == "bad_input"
+            and isinstance(relative_payload.get("error"), str)
+            and relative_payload.get("error").startswith("vault refresh failed:")
+            and relative_payload.get("refresh") == {"status": "ok", "vault": "relative/vault"}
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={relative_run.returncode} payload={relative_payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={relative_run.stderr!r}",
+        )
+
+        missing = root / "missing-helper.py"
+        missing_run = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **_helper_extra(missing),
+        )
+        try:
+            missing_payload = _json(missing_run.stdout)
+        except Exception as exc:
+            missing_payload = {"_error": str(exc), "_stdout": missing_run.stdout}
+        suite.check(
+            "T15",
+            "helper missing -> bad_input, refresh null, no tmp run dir",
+            missing_run.returncode == 2
+            and missing_payload.get("status") == "bad_input"
+            and isinstance(missing_payload.get("error"), str)
+            and missing_payload.get("error").startswith("vault refresh failed:")
+            and missing_payload.get("refresh") is None
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={missing_run.returncode} payload={missing_payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={missing_run.stderr!r}",
+        )
+
+        marker = root / "helper-called"
+        marked = root / "marker-helper.py"
+        _write_vault_helper(
+            marked, {"status": "ok", "vault": str(vault)}, marker=marker,
+        )
+        unmarked = _run(
+            home, proj, tmp_root, agent, ["new", "task"], **_helper_extra(marked),
+        )
+        suite.check(
+            "T15",
+            "new without --impl does not call the vault helper",
+            unmarked.returncode == 0
+            and unmarked.stderr == ""
+            and not marker.exists()
+            and unmarked.stdout.strip().endswith("/specs/task.md"),
+            f"exit={unmarked.returncode} stdout={unmarked.stdout!r} "
+            f"stderr={unmarked.stderr!r} marker={marker.exists()}",
+        )
+    finally:
+        _rm(root)
+
+
+def test_t16(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t16-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, helper = _impl_world(root)
+        impl_abs = str(impl)
+        extra = _helper_extra(helper)
+
+        fail_root = root / "root-fail-helper.py"
+        _write_vault_helper(
+            fail_root,
+            {"status": "ok", "vault": str(vault)},
+            root={"status": "error", "error": "vault not found", "vault": str(vault)},
+            root_exit=1,
+        )
+        failed_new = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **_helper_extra(fail_root),
+        )
+        try:
+            failed_payload = _json(failed_new.stdout)
+        except Exception as exc:
+            failed_payload = {"_error": str(exc), "_stdout": failed_new.stdout}
+        suite.check(
+            "T16",
+            "root failure on new --impl -> bad_input, no tmp run dir",
+            failed_new.returncode == 2
+            and failed_payload.get("status") == "bad_input"
+            and failed_payload.get("error") == "vault root failed"
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={failed_new.returncode} payload={failed_payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={failed_new.stderr!r}",
+        )
+
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", impl_abs], **extra,
+        )
+        spec = completed.stdout.strip()
+        Path(spec).write_text("# task\n", encoding="utf-8")
+        old = _paths_env(proj, tmp_root, fail_root)
+        try:
+            rejected = _paths.accept_run_spec(spec, str(proj), require_file=True)
+            is_spec = _paths.is_spec(spec, str(proj))
+            suite.check(
+                "T16",
+                "root failure rejects a vault-shaped spec",
+                completed.returncode == 0
+                and rejected == "vault root is not available"
+                and is_spec is False,
+                f"new={completed.returncode} rejected={rejected!r} is_spec={is_spec} "
+                f"stdout={completed.stdout!r}",
+            )
+        finally:
+            _paths_env_restore(old)
+    finally:
+        _rm(root)
+
+
+def test_t17(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t17-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, _helper = _impl_world(root)
+        other = root / "other-vault"
+        other.mkdir()
+        os.chmod(other, 0o755)
+        mismatch = root / "mismatch-helper.py"
+        _write_vault_helper(
+            mismatch,
+            {"status": "ok", "vault": str(vault)},
+            root={"status": "ok", "vault": str(other), "vault_name": other.name},
+        )
+        ran = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **_helper_extra(mismatch),
+        )
+        try:
+            payload = _json(ran.stdout)
+        except Exception as exc:
+            payload = {"_error": str(exc), "_stdout": ran.stdout}
+        suite.check(
+            "T17",
+            "refresh/root vault mismatch -> bad_input, no tmp run dir",
+            ran.returncode == 2
+            and payload.get("status") == "bad_input"
+            and payload.get("error") == "vault mismatch"
+            and _tmp_run_dirs(tmp_root, proj) == [],
+            f"exit={ran.returncode} payload={payload!r} "
+            f"dirs={_tmp_run_dirs(tmp_root, proj)!r} stderr={ran.stderr!r}",
+        )
+    finally:
+        _rm(root)
+
+
+def test_t18(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t18-")))
+    try:
+        home, proj, tmp_root, agent, vault, _feature, impl, _plan, _helper = _impl_world(root)
+        marker = root / "helper-called"
+        marked = root / "marker-helper.py"
+        _write_vault_helper(
+            marked,
+            {"status": "ok", "vault": str(vault)},
+            root={"status": "ok", "vault": str(vault), "vault_name": vault.name},
+            marker=marker,
+        )
+        src = proj / "src" / "app.py"
+        src.parent.mkdir()
+        src.write_text("x = 1\n", encoding="utf-8")
+        old = _paths_env(proj, tmp_root, marked)
+        try:
+            is_spec = _paths.is_spec(str(src), str(proj))
+            classified = _paths.classify_write_target("Write", {"file_path": str(src)})
+            suite.check(
+                "T18",
+                "non-vault project file never invokes the vault helper",
+                is_spec is False
+                and classified == "code"
+                and not marker.exists(),
+                f"is_spec={is_spec} class={classified} marker={marker.exists()}",
+            )
+        finally:
+            _paths_env_restore(old)
+
+        extra = _helper_extra(marked)
+        completed = _run(
+            home, proj, tmp_root, agent,
+            ["new", "task", "--impl", str(impl)], **extra,
+        )
+        spec = completed.stdout.strip()
+        Path(spec).write_text("# task\n", encoding="utf-8")
+        if marker.exists():
+            marker.unlink()
+        _paths._SKILL_VAULT_ROOT_CACHE.clear()
+        old = _paths_env(proj, tmp_root, marked)
+        try:
+            ok = _paths.accept_run_spec(spec, str(proj), require_file=True)
+            suite.check(
+                "T18",
+                "vault-shaped spec does invoke the helper root command",
+                completed.returncode == 0
+                and ok is None
+                and marker.exists()
+                and "root" in marker.read_text(encoding="utf-8").splitlines(),
+                f"new={completed.returncode} accept={ok!r} marker={marker.exists()} "
+                f"text={marker.read_text(encoding='utf-8') if marker.exists() else None!r}",
+            )
+        finally:
+            _paths_env_restore(old)
+    finally:
+        _rm(root)
+
+
+def test_t19(suite: Suite):
+    root = Path(os.path.realpath(tempfile.mkdtemp(prefix="spec-loc-t19-")))
+    try:
+        vault = root / "plain-vault"
+        vault.mkdir()
+        marker = root / "git-called"
+        bindir = root / "bin"
+        bindir.mkdir()
+        git = bindir / "git"
+        git.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "open(%r, 'a', encoding='utf-8').write(' '.join(sys.argv) + '\\n')\n"
+            "raise SystemExit(1)\n" % str(marker),
+            encoding="utf-8",
+        )
+        git.chmod(0o755)
+        script = (
+            ROOT.parent
+            / "skills"
+            / "tl-resolve-obsidian-doc"
+            / "scripts"
+            / "obsidian_vault.py"
+        )
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-I", str(script), "--vault", str(vault), "root"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        try:
+            data = json.loads(proc.stdout)
+        except Exception as exc:
+            data = {"_error": str(exc), "_stdout": proc.stdout}
+        suite.check(
+            "T19",
+            "real skill root --vault tmpdir: JSON ok, no git",
+            script.is_file()
+            and proc.returncode == 0
+            and data.get("status") == "ok"
+            and os.path.realpath(data.get("vault") or "") == os.path.realpath(vault)
+            and data.get("vault_name") == "plain-vault"
+            and proc.stdout.count("\n") == 1
+            and not marker.exists()
+            and not (vault / ".git").exists(),
+            f"exit={proc.returncode} data={data!r} stdout={proc.stdout!r} "
+            f"stderr={proc.stderr!r} marker={marker.exists()}",
+        )
+    finally:
+        _rm(root)
+
+
 def main() -> int:
     suite = Suite()
     test_t1(suite)
@@ -690,6 +1594,16 @@ def main() -> int:
     test_t7(suite)
     test_t8(suite)
     test_t9(suite)
+    test_t10(suite)
+    test_t11(suite)
+    test_t12(suite)
+    test_t13(suite)
+    test_t14(suite)
+    test_t15(suite)
+    test_t16(suite)
+    test_t17(suite)
+    test_t18(suite)
+    test_t19(suite)
     print(f"Tally: {suite.passed} passed, {suite.failed} failed")
     return 0 if suite.failed == 0 and suite.passed > 0 else 1
 

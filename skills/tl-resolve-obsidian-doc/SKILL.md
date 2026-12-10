@@ -36,6 +36,10 @@ python3 -I ~/.claude/skills/tl-resolve-obsidian-doc/scripts/obsidian_vault.py in
 
 `--vault` defaults to `~/workplace/project/Obsidian_doc`. `--vault-name` defaults to that directory's basename.
 
+## Getting the vault path (for other tools)
+
+Run `python3 -I ~/.claude/skills/tl-resolve-obsidian-doc/scripts/obsidian_vault.py root` and read `"vault"`. It never refreshes; use `refresh` when the content must be current.
+
 ## Every lookup or search refreshes first
 
 `resolve`, `find`, `save-path`, `rules`, `plan-add`, `plan-remove`, `plan-move`, and `index-check` refresh automatically. For any other search over the vault (Grep, rg), run `refresh` immediately before that search, every time, not once per session. There is no `--no-refresh` flag. `find '<query>' --content` searches text in `.md`, `.canvas`, `.base`, and `.txt` files.

@@ -1277,5 +1277,90 @@ class SectionSelectionUnit(unittest.TestCase):
         self.assertEqual(section["insert_after_line"], info["line_count"])
 
 
+class RootCommandCases(unittest.TestCase):
+    def test_root_without_git_repo(self) -> None:
+        root = tempfile.mkdtemp(dir=TESTTMP)
+        self.addCleanup(shutil.rmtree, root, True)
+        vault = os.path.join(root, "plain-vault")
+        os.mkdir(vault)
+        bindir = os.path.join(root, "bin")
+        os.mkdir(bindir)
+        marker = os.path.join(root, "git-called")
+        git = os.path.join(bindir, "git")
+        with open(git, "w", encoding="utf-8") as handle:
+            handle.write(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                f"open({marker!r}, 'a', encoding='utf-8').write(' '.join(sys.argv) + '\\n')\n"
+                "raise SystemExit(1)\n"
+            )
+        os.chmod(git, 0o755)
+        env = make_env()
+        env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+        code, data, raw = run_helper(vault, ["root"])
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(os.path.realpath(data["vault"]), os.path.realpath(vault))
+        self.assertEqual(data["vault_name"], "plain-vault")
+        self.assertEqual(data, {"status": "ok", "vault": data["vault"], "vault_name": "plain-vault"})
+        self.assertEqual(raw.count("\n"), 1)
+        self.assertFalse(os.path.exists(marker))
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", SCRIPT, "--vault", vault, "root"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertFalse(os.path.exists(marker))
+
+    def test_root_missing_directory(self) -> None:
+        root = tempfile.mkdtemp(dir=TESTTMP)
+        self.addCleanup(shutil.rmtree, root, True)
+        missing = os.path.join(root, "no-such-vault")
+        assert_vault_allowed(os.path.dirname(missing))
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", SCRIPT, "--vault", missing, "root"],
+            capture_output=True,
+            text=True,
+            env=make_env(),
+            check=False,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 1, data)
+        self.assertEqual(data["status"], "error")
+        self.assertEqual(data["error"], "vault not found")
+        self.assertEqual(os.path.realpath(data["vault"]), os.path.realpath(missing))
+        self.assertEqual(proc.stdout.count("\n"), 1)
+
+    def test_root_vault_name_override(self) -> None:
+        root = tempfile.mkdtemp(dir=TESTTMP)
+        self.addCleanup(shutil.rmtree, root, True)
+        vault = os.path.join(root, "plain-vault")
+        os.mkdir(vault)
+        code, data, _raw = run_helper(vault, ["--vault-name", "CustomName", "root"])
+        self.assertEqual(code, 0, data)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["vault_name"], "CustomName")
+        self.assertEqual(os.path.realpath(data["vault"]), os.path.realpath(vault))
+
+    def test_vault_root_function_has_no_side_effects(self) -> None:
+        module = load_helper()
+        root = tempfile.mkdtemp(dir=TESTTMP)
+        self.addCleanup(shutil.rmtree, root, True)
+        vault = os.path.join(root, "named")
+        os.mkdir(vault)
+        self.assertEqual(module.vault_root(vault), os.path.realpath(vault))
+        missing = os.path.join(root, "absent")
+        self.assertEqual(module.vault_root(missing), os.path.realpath(missing))
+        self.assertFalse(os.path.exists(missing))
+        tilde = os.path.join("~", "no-touch-vault-root-test")
+        self.assertEqual(
+            module.vault_root(tilde),
+            os.path.realpath(os.path.expanduser(tilde)),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

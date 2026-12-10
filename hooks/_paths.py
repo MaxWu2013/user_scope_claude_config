@@ -2,6 +2,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import PurePath
 
@@ -618,6 +620,324 @@ def tmp_roots():
     return given, os.path.realpath(given)
 
 
+_SKILL_VAULT_ROOT_CACHE = {}
+
+
+def obsidian_helper():
+    helper = os.environ.get("CURSOR_RUN_VAULT_HELPER")
+    if helper:
+        return helper
+    return os.path.join(
+        os.path.expanduser("~"),
+        ".claude",
+        "skills",
+        "tl-resolve-obsidian-doc",
+        "scripts",
+        "obsidian_vault.py",
+    )
+
+
+def _run_skill_vault_root(helper):
+    if not helper or not os.path.isfile(helper):
+        return None
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", helper, "root"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        obj = json.loads(proc.stdout)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    vault = obj.get("vault")
+    if not isinstance(vault, str) or vault == "":
+        return None
+    if not os.path.isabs(vault) or not os.path.isdir(vault):
+        return None
+    return os.path.normpath(vault)
+
+
+def skill_vault_root():
+    """Resolved vault directory from the helper `root` command. Cached per process."""
+    helper = obsidian_helper()
+    if helper in _SKILL_VAULT_ROOT_CACHE:
+        return _SKILL_VAULT_ROOT_CACHE[helper]
+    found = _run_skill_vault_root(helper)
+    _SKILL_VAULT_ROOT_CACHE[helper] = found
+    return found
+
+
+def _valid_seg(name, max_len: int) -> bool:
+    """One vault path segment: alnum (incl. non-ASCII) plus ._- after the first char."""
+    if not isinstance(name, str) or name in (".", ".."):
+        return False
+    if len(name) < 1 or len(name) > max_len or "/" in name:
+        return False
+    if not name[0].isalnum():
+        return False
+    extra = "._-"
+    return all(char.isalnum() or char in extra for char in name)
+
+
+def valid_feature_name(name) -> bool:
+    return _valid_seg(name, 64)
+
+
+def valid_plan_stem(name) -> bool:
+    return _valid_seg(name, 128) and not name.endswith(".impl")
+
+
+def _split_vault_spec_name(name):
+    """(ts, task) for '<ts>-<task>.md', else None."""
+    if not isinstance(name, str) or not name.endswith(".md"):
+        return None
+    body = name[:-3]
+    if len(body) < 24:
+        return None
+    ts, sep, task = body[:22], body[22:23], body[23:]
+    if sep != "-" or _TS_RE.fullmatch(ts) is None or not valid_task_name(task):
+        return None
+    try:
+        datetime.strptime(ts, "%Y%m%d-%H%M%S-%f")
+    except ValueError:
+        return None
+    return ts, task
+
+
+def _vault_rel_parts(rel):
+    """(feature, plan, ts, task) for SharedPlan/ImplementPlan/<feature>/<plan>/specs/<ts>-<task>.md."""
+    if not isinstance(rel, str) or rel == "":
+        return None
+    parts = rel.split(os.sep)
+    if (
+        len(parts) != 6
+        or parts[0] != "SharedPlan"
+        or parts[1] != "ImplementPlan"
+        or parts[4] != "specs"
+        or not valid_feature_name(parts[2])
+        or not valid_plan_stem(parts[3])
+    ):
+        return None
+    parsed = _split_vault_spec_name(parts[5])
+    if parsed is None:
+        return None
+    ts, task = parsed
+    return parts[2], parts[3], ts, task
+
+
+def _vault_path_parts(path):
+    """Vault spec layout from the last six path parts.
+
+    Returns (candidate_vault, feature, plan, ts, task) when the last six parts
+    are SharedPlan/ImplementPlan/<feature>/<plan>/specs/<ts>-<task>.md.
+    Returns False when those slots match but a name rule fails.
+    Returns None when the path is not vault-shaped. Candidate vault is the
+    prefix before SharedPlan.
+    """
+    if not isinstance(path, str) or path == "":
+        return None
+    norm = os.path.normpath(path)
+    if not os.path.isabs(norm):
+        return None
+    parts = norm.split(os.sep)
+    if len(parts) < 7:
+        return None
+    tail = parts[-6:]
+    if tail[0] != "SharedPlan" or tail[1] != "ImplementPlan" or tail[4] != "specs":
+        return None
+    parsed = _vault_rel_parts(os.sep.join(tail))
+    if parsed is None:
+        return False
+    prefix = os.sep.join(parts[:-6])
+    candidate = os.path.normpath(prefix) if prefix else os.sep
+    if not os.path.isabs(candidate):
+        return None
+    feature, plan, ts, task = parsed
+    return candidate, feature, plan, ts, task
+
+
+def _same_rel(stored, expected):
+    if not isinstance(stored, str) or stored == "":
+        return False
+    return os.path.normpath(stored) == os.path.normpath(expected)
+
+
+def _accept_vault_spec(path, proj, *, require_file=True):
+    """None when path is a vault run spec. Otherwise a short error string."""
+    parsed = _vault_path_parts(path)
+    if parsed is None:
+        return "spec is outside the vault"
+    if parsed is False:
+        return "spec path is not a vault run spec"
+    given, feature, plan, ts, _task = parsed
+    root = skill_vault_root()
+    if root is None:
+        return "vault root is not available"
+    try:
+        if os.path.realpath(given) != os.path.realpath(root):
+            return "spec is outside the vault"
+    except OSError:
+        return "spec path is not valid"
+    try:
+        resolved = os.path.realpath(given)
+    except OSError:
+        return "spec path is not valid"
+    norm = os.path.normpath(path)
+    rel = _rel_under(norm, given)
+    if rel is None:
+        return "spec is outside the vault"
+    expected = os.path.normpath(os.path.join(resolved, rel))
+    parts = rel.split(os.sep)
+    run_json = os.path.join(
+        tmp_roots()[1], os.path.basename(os.path.normpath(proj)), ts, "run.json"
+    )
+    try:
+        loaded = _read_run_json(run_json)
+    except FileNotFoundError:
+        return "run.json is missing or unreadable"
+    except OSError:
+        return "run.json is missing or unreadable"
+    if isinstance(loaded, str):
+        return loaded
+    stored_impl = loaded.get("impl")
+    stored_spec = loaded.get("spec")
+    if "vault" in loaded:
+        return "run.json is not valid"
+    if not isinstance(stored_impl, str) or stored_impl == "" or os.path.isabs(stored_impl):
+        return "run.json is not valid"
+    if not isinstance(stored_spec, str) or stored_spec == "" or os.path.isabs(stored_spec):
+        return "run.json is not valid"
+    try:
+        if os.path.normpath(os.path.realpath(norm)) != os.path.normpath(expected):
+            return "spec path resolves through an unexpected symlink"
+    except OSError:
+        return "spec path is not valid"
+    current = resolved
+    stats = []
+    for index, part in enumerate(parts):
+        current = os.path.join(current, part)
+        try:
+            st = os.lstat(current)
+        except FileNotFoundError:
+            if index == len(parts) - 1 and not require_file:
+                stats.append(None)
+                break
+            return "spec path is not a vault run spec"
+        except OSError:
+            return "spec path is not valid"
+        if stat.S_ISLNK(st.st_mode):
+            return "spec path resolves through an unexpected symlink"
+        stats.append(st)
+    if any(st is None or not stat.S_ISDIR(st.st_mode) for st in stats[:5]):
+        return "spec path is not a vault run spec"
+    if not _owned_dir(stats[2]) or not _owned_dir(stats[3]) or not _owned_dir(stats[4]):
+        return "run directory is not a private directory owned by the current user"
+    file_stat = stats[5] if len(stats) == 6 else None
+    if file_stat is None:
+        if require_file:
+            return "spec file is missing"
+    elif not _owned_file(file_stat):
+        return "spec file is not a regular file owned by the current user"
+    impl_given = os.path.join(
+        given, "SharedPlan", "ImplementPlan", feature, plan + ".impl.md"
+    )
+    impl_path = os.path.join(
+        resolved, "SharedPlan", "ImplementPlan", feature, plan + ".impl.md"
+    )
+    try:
+        impl_st = os.lstat(impl_path)
+    except FileNotFoundError:
+        return "impl file not found: " + impl_given
+    except OSError:
+        return "impl path is not valid"
+    if stat.S_ISLNK(impl_st.st_mode):
+        return "impl path resolves through an unexpected symlink"
+    if not _owned_file(impl_st):
+        return "impl file is not a regular file owned by the current user"
+    if loaded.get("project") != proj:
+        return "run.json project does not match"
+    if loaded.get("feature") != feature:
+        return "run.json feature does not match"
+    if loaded.get("plan") != plan:
+        return "run.json plan does not match"
+    impl_rel = os.path.join("SharedPlan", "ImplementPlan", feature, plan + ".impl.md")
+    if not _same_rel(stored_impl, impl_rel):
+        return "run.json impl does not match"
+    if not _same_rel(stored_spec, rel):
+        return "run.json spec does not match"
+    return None
+
+
+def run_layout(spec, proj):
+    """Paths for a tmp or vault run spec: kind, run_dir, log, result, task, ts, feature, plan."""
+    spec = os.path.normpath(spec)
+    given_tmp, resolved_tmp = tmp_roots()
+    rel = _rel_under(spec, given_tmp)
+    if rel is None and resolved_tmp != given_tmp:
+        rel = _rel_under(spec, resolved_tmp)
+    if rel is not None:
+        parts = rel.split(os.sep)
+        if len(parts) == 4 and parts[2] == "specs" and parts[3].endswith(".md"):
+            task = parts[3][:-3]
+            ts = parts[1]
+            stem = spec.removesuffix(".md")
+            return {
+                "kind": "tmp",
+                "run_dir": os.path.dirname(os.path.dirname(spec)),
+                "log_path": stem + ".log",
+                "result_path": stem + ".result.json",
+                "task": task,
+                "ts": ts,
+                "feature": None,
+                "plan": None,
+            }
+    parsed = _vault_path_parts(spec)
+    matched = False
+    if parsed:
+        candidate, feature, plan, ts, task = parsed
+        root = skill_vault_root()
+        try:
+            matched = (
+                root is not None
+                and os.path.realpath(candidate) == os.path.realpath(root)
+            )
+        except OSError:
+            matched = False
+    if not matched:
+        stem = spec.removesuffix(".md")
+        return {
+            "kind": "tmp",
+            "run_dir": os.path.dirname(os.path.dirname(spec)),
+            "log_path": stem + ".log",
+            "result_path": stem + ".result.json",
+            "task": os.path.basename(stem),
+            "ts": os.path.basename(os.path.dirname(os.path.dirname(spec))),
+            "feature": None,
+            "plan": None,
+        }
+    run_dir = os.path.join(given_tmp, os.path.basename(os.path.normpath(proj)), ts)
+    return {
+        "kind": "vault",
+        "run_dir": run_dir,
+        "log_path": os.path.join(run_dir, task + ".log"),
+        "result_path": spec.removesuffix(".md") + ".result.json",
+        "task": task,
+        "ts": ts,
+        "feature": feature,
+        "plan": plan,
+    }
+
+
 def _legacy_state_spec(p, proj) -> bool:
     pp = PurePath(p)
     return pp.parent == PurePath(proj, ".claude", "specs") and pp.suffix.lower() in SPEC_EXT
@@ -686,7 +1006,7 @@ def _read_run_json(path):
 
 
 def accept_run_spec(path, proj, *, require_file=True):
-    """None when path is a tmp run spec. Otherwise a short error string.
+    """None when path is a tmp or vault run spec. Otherwise a short error string.
 
     require_file is False for classification, so the orchestrator can Write
     the .md that `cursor-run new` has not created yet. Every other check is
@@ -707,7 +1027,12 @@ def accept_run_spec(path, proj, *, require_file=True):
     else:
         expected = None
     if rel is None or expected is None:
-        return "spec is outside the tmp run root"
+        vault_err = _accept_vault_spec(path, proj, require_file=require_file)
+        if vault_err is None:
+            return None
+        if vault_err == "spec is outside the vault":
+            return "spec is outside the tmp run root"
+        return vault_err
     parts = rel.split(os.sep)
     if (
         len(parts) != 4
@@ -768,9 +1093,9 @@ def accept_run_spec(path, proj, *, require_file=True):
 
 
 def is_spec(p, proj):
-    """Legacy .claude/specs records, or a tmp run spec (file may not exist yet).
+    """Legacy .claude/specs records, or a tmp/vault run spec (file may not exist yet).
 
-    Any error while checking a tmp path means it is not a spec.
+    Any error while checking a tmp or vault path means it is not a spec.
     """
     try:
         if _legacy_state_spec(p, proj):
@@ -855,9 +1180,14 @@ __all__ = [
     "registry",
     "match",
     "valid_task_name",
+    "valid_feature_name",
+    "valid_plan_stem",
     "tmp_roots",
+    "obsidian_helper",
+    "skill_vault_root",
     "is_legacy_run_arg",
     "accept_run_spec",
+    "run_layout",
     "is_spec",
     "under",
     "resolve_target",

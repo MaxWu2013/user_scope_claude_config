@@ -17,7 +17,8 @@ REQUIRED = ("cursor-run new", "printed path", "file-writer", "main session")
 CODE_SENTENCE = (
     "Code goes only through ~/.claude/hooks/bin/cursor-run new <task>, "
     "then write the spec at the printed path, "
-    "then ~/.claude/hooks/bin/cursor-run <path>."
+    "then ~/.claude/hooks/bin/cursor-run <path>. "
+    "With --impl <impl.md>, the spec goes to SharedPlan/ImplementPlan/<feature>/<plan>/specs/ in the vault."
 )
 STATE_SENTENCE = "Specs, memory and plans belong to the main session."
 DOC_STRICT = "Document edits go to the file-writer subagent."
@@ -133,7 +134,7 @@ def main():
         and isinstance(parsed, dict)
         and parsed.get("hookSpecificOutput", {}).get("hookEventName") == "SessionStart"
         and isinstance(text, str)
-        and len(text) <= 1253
+                and len(text) <= 1356
         and all(part in text for part in REQUIRED),
         f"exit={completed.returncode} stdout={completed.stdout!r} stderr={completed.stderr!r} parsed={parsed!r}",
     )
@@ -338,7 +339,7 @@ def text_cases(check):
                         and isinstance(parsed, dict)
                         and parsed.get("hookSpecificOutput", {}).get("hookEventName") == "SessionStart"
                         and got == expected
-                        and len(expected) <= 1253,
+                        and len(expected) <= 1356,
                         f"stdout={completed.stdout!r} stderr={completed.stderr!r}",
                     )
         check(
