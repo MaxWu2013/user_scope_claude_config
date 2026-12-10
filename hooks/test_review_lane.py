@@ -19,6 +19,7 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+import _agent_model
 import _opus_arbitration as arb
 import _review_lane as lane
 
@@ -902,6 +903,312 @@ def test_tx_guard(suite):
         world.close()
 
 
+REVIEWER_TOOLS = frozenset({"Read", "Grep", "Glob"})
+REVIEWER_NAME = "opus-pr-reviewer"
+SONNET_REVIEWER_NAME = "sonnet-pr-reviewer"
+
+
+def _write_agent(path, name, model, tools=None, extra=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["---", "name: %s" % name, "model: %s" % model]
+    if tools is not None:
+        lines.append("tools: %s" % tools)
+    if extra:
+        lines.append(extra.rstrip("\n"))
+    lines.extend(["---", "body", ""])
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _write_reviewer(path, name=REVIEWER_NAME, model="opus", tools="Read, Grep, Glob", extra=""):
+    _write_agent(path, name, model, tools=tools, extra=extra)
+
+
+def _install_plugin_agent(world, name, tools="Read, Grep, Glob", model="opus"):
+    plug = world.home / ".claude" / "plugins" / "reviewplug"
+    _write_reviewer(plug / "agents" / ("%s.md" % name), name=name, model=model, tools=tools)
+    catalog = {
+        "version": 2,
+        "plugins": {
+            "reviewplug@test": [{"scope": "user", "installPath": str(plug), "version": "1"}],
+        },
+    }
+    plugins = world.home / ".claude" / "plugins"
+    plugins.mkdir(parents=True, exist_ok=True)
+    (plugins / "installed_plugins.json").write_text(json.dumps(catalog), encoding="utf-8")
+
+
+def test_reviewer_identity(suite):
+    world = World()
+    try:
+        project = world.root / "project"
+        project.mkdir()
+        user_file = world.home / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        _write_reviewer(user_file)
+        payload = {"cwd": str(project)}
+        project_file = project / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        _write_reviewer(project_file, tools="Read")
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R04",
+            "distinct project opus-pr-reviewer.md is shadowed",
+            status == "shadowed",
+            "status=%s" % status,
+        )
+        project_file.unlink()
+        _install_plugin_agent(world, REVIEWER_NAME)
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R04",
+            "plugin opus-pr-reviewer.md is shadowed",
+            status == "shadowed",
+            "status=%s" % status,
+        )
+        plugin_agent = world.home / ".claude" / "plugins" / "reviewplug" / "agents" / (
+            "%s.md" % REVIEWER_NAME
+        )
+        plugin_agent.unlink()
+        home_payload = {"cwd": str(world.home)}
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, home_payload,
+        )
+        suite.check(
+            "R04",
+            "home-directory project is not a reviewer shadow",
+            status == "ok",
+            "status=%s" % status,
+        )
+        home_link = world.root / "home-link"
+        home_link.symlink_to(world.home)
+        link_payload = {"cwd": str(home_link)}
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, link_payload,
+        )
+        suite.check(
+            "R04",
+            "symlinked home project is not a reviewer shadow",
+            status == "ok",
+            "status=%s" % status,
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        project = world.root / "project"
+        project.mkdir()
+        payload = {"cwd": str(project)}
+        user_file = world.home / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        cases = (
+            ("Read only", "Read"),
+            ("extra Bash", "Read, Grep, Glob, Bash"),
+            ("empty list", "[]"),
+            ("duplicates collapsing", "Read, Read, Grep, Glob"),
+        )
+        for label, tools in cases:
+            _write_reviewer(user_file, tools=tools)
+            status = _agent_model.reviewer_definition_status(
+                REVIEWER_NAME, REVIEWER_TOOLS, payload,
+            )
+            suite.check(
+                "R05",
+                "tools %s is invalid" % label,
+                status == "invalid",
+                "status=%s tools=%s" % (status, tools),
+            )
+        _write_reviewer(user_file, tools=None)
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "omitted tools is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        _write_reviewer(user_file, extra="disallowedTools: Bash")
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "disallowedTools is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        _write_reviewer(user_file, model="sonnet")
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "model sonnet is invalid for opus reviewer",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        _write_reviewer(user_file, name="other-reviewer")
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "name mismatch is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        real = world.home / ".claude" / "agents" / "reviewer-real.md"
+        _write_reviewer(real)
+        if user_file.exists() or user_file.is_symlink():
+            user_file.unlink()
+        user_file.symlink_to(real)
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "symlinked user file is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        user_file.unlink()
+        user_file.parent.mkdir(parents=True, exist_ok=True)
+        user_file.write_text(
+            "---\nname: %s\nmodel: opus\ntools: Read, Grep, Glob\n" % REVIEWER_NAME,
+            encoding="utf-8",
+        )
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "malformed frontmatter is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        user_file.unlink()
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "missing user file is missing",
+            status == "missing",
+            "status=%s" % status,
+        )
+        for label, tools in (
+            ("csv Glob, Read, Grep", "Glob, Read, Grep"),
+            ("flow [Grep, Glob, Read]", "[Grep, Glob, Read]"),
+        ):
+            _write_reviewer(user_file, tools=tools)
+            status = _agent_model.reviewer_definition_status(
+                REVIEWER_NAME, REVIEWER_TOOLS, payload,
+            )
+            suite.check(
+                "R05",
+                "correct tools %s is ok" % label,
+                status == "ok",
+                "status=%s tools=%s" % (status, tools),
+            )
+        sonnet_file = world.home / ".claude" / "agents" / ("%s.md" % SONNET_REVIEWER_NAME)
+        _write_reviewer(sonnet_file, name=SONNET_REVIEWER_NAME, model="sonnet")
+        status = _agent_model.sonnet_reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "correct sonnet reviewer is ok",
+            status == "ok",
+            "status=%s" % status,
+        )
+        _write_reviewer(sonnet_file, name=SONNET_REVIEWER_NAME, model="opus")
+        status = _agent_model.sonnet_reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R05",
+            "sonnet reviewer with model opus is invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
+        _write_reviewer(sonnet_file, name=SONNET_REVIEWER_NAME, model="sonnet")
+        status = _agent_model.reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload, model="opus",
+        )
+        suite.check(
+            "R05",
+            "opus check rejects a sonnet reviewer file",
+            status == "invalid",
+            "status=%s" % status,
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        project = world.root / "project"
+        project.mkdir()
+        payload = {"cwd": str(project)}
+        judge = world.home / ".claude" / "agents" / "opus-judge.md"
+        planner = world.home / ".claude" / "agents" / "opus-planner.md"
+        _write_agent(judge, "opus-judge", "opus", tools="Read")
+        _write_agent(planner, "opus-planner", "opus", tools="Read")
+        judge_ok = _agent_model.judge_definition_status(payload, "opus-judge")
+        planner_ok = _agent_model.planner_definition_status(payload, "opus-planner")
+        suite.check(
+            "REG",
+            "valid judge and planner stay ok",
+            judge_ok == "ok" and planner_ok == "ok",
+            "judge=%s planner=%s" % (judge_ok, planner_ok),
+        )
+        project_judge = project / ".claude" / "agents" / "opus-judge.md"
+        project_planner = project / ".claude" / "agents" / "opus-planner.md"
+        _write_agent(project_judge, "opus-judge", "opus", tools="Read")
+        _write_agent(project_planner, "opus-planner", "opus", tools="Read")
+        judge_shadow = _agent_model.judge_definition_status(payload, "opus-judge")
+        planner_shadow = _agent_model.planner_definition_status(payload, "opus-planner")
+        suite.check(
+            "REG",
+            "project judge and planner stay shadowed",
+            judge_shadow == "shadowed" and planner_shadow == "PLANNER_SHADOWED",
+            "judge=%s planner=%s" % (judge_shadow, planner_shadow),
+        )
+        project_judge.unlink()
+        project_planner.unlink()
+        _write_agent(judge, "opus-judge", "sonnet", tools="Read")
+        _write_agent(planner, "opus-planner", "opus", tools="Read, Bash")
+        judge_bad = _agent_model.judge_definition_status(payload, "opus-judge")
+        planner_bad = _agent_model.planner_definition_status(payload, "opus-planner")
+        suite.check(
+            "REG",
+            "invalid judge and planner stay invalid",
+            judge_bad == "invalid" and planner_bad == "PLANNER_DEFINITION_INVALID",
+            "judge=%s planner=%s" % (judge_bad, planner_bad),
+        )
+        _write_agent(judge, "opus-judge", "opus", tools="Read")
+        home_payload = {"cwd": str(world.home)}
+        judge_home = _agent_model.judge_definition_status(home_payload, "opus-judge")
+        suite.check(
+            "REG",
+            "home-directory project is still not a judge shadow",
+            judge_home == "ok",
+            "status=%s" % judge_home,
+        )
+        _write_agent(planner, "opus-planner", "opus", tools="Read")
+        _install_plugin_agent(world, "opus-planner", tools="Read")
+        planner_plugin = _agent_model.planner_definition_status(payload, "opus-planner")
+        suite.check(
+            "REG",
+            "plugin planner stays PLANNER_SHADOWED",
+            planner_plugin == "PLANNER_SHADOWED",
+            "status=%s" % planner_plugin,
+        )
+    finally:
+        world.close()
+
+
 def test_sweep(suite):
     world = World()
     try:
@@ -1027,6 +1334,7 @@ def main():
     test_accounting(suite)
     test_concurrency(suite)
     test_tx_guard(suite)
+    test_reviewer_identity(suite)
     test_sweep(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:

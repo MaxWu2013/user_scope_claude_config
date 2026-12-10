@@ -955,14 +955,24 @@ def _bare_tool_token(raw):
     return text
 
 
+def _unique_name_set(names):
+    """Set of names, or None when names is not a unique list."""
+    if names is None:
+        return None
+    found = set(names)
+    if len(found) != len(names):
+        return None
+    return found
+
+
 def _flow_tool_names(text):
-    """Set of names in a flow list, or None when the list is not plain names."""
+    """Set of names in a flow list, or None when the list is not unique names."""
     if not isinstance(text, str) or not text.startswith("[") or not text.endswith("]"):
         return None
     inner = text[1:-1].strip()
     if inner == "":
         return set()
-    names = set()
+    names = []
     buf = []
     quote = None
     for ch in inner:
@@ -979,7 +989,7 @@ def _flow_tool_names(text):
             token = _bare_tool_token("".join(buf))
             if token is None:
                 return None
-            names.add(token)
+            names.append(token)
             buf = []
             continue
         if ch in "[]{}":
@@ -990,12 +1000,27 @@ def _flow_tool_names(text):
     token = _bare_tool_token("".join(buf))
     if token is None:
         return None
-    names.add(token)
-    return names
+    names.append(token)
+    return _unique_name_set(names)
+
+
+def _csv_tool_names(text):
+    """Set of names in a comma-separated scalar, or None when not unique names."""
+    if not isinstance(text, str) or text.strip() == "":
+        return None
+    names = []
+    for part in text.split(","):
+        token = _bare_tool_token(part)
+        if token is None:
+            return None
+        names.append(token)
+    if not names:
+        return None
+    return _unique_name_set(names)
 
 
 def _tool_name_set(value):
-    """Tool names from a scalar or a flow list. None when the value is not that."""
+    """Tool names from a scalar, csv, or a flow list. None when not that."""
     if isinstance(value, list):
         if value == []:
             return set()
@@ -1005,10 +1030,34 @@ def _tool_name_set(value):
     text = value.strip()
     if text.startswith("["):
         return _flow_tool_names(text)
+    if "," in text:
+        return _csv_tool_names(text)
     token = _bare_tool_token(text)
     if token is None:
         return None
     return {token}
+
+
+def _tools_are_exactly(fields, expected):
+    """True when tools resolves to exactly expected and disallowedTools is absent.
+
+    Accept a comma-separated scalar or a flow list, including quotes and
+    surrounding space. Duplicates that would collapse into a pass, an empty
+    list, an omitted field, *, extra tools, and any disallowedTools key
+    are rejected.
+    """
+    if isinstance(expected, set):
+        expected = frozenset(expected)
+    if not isinstance(expected, frozenset) or not expected:
+        return False
+    if not isinstance(fields, dict) or "tools" not in fields:
+        return False
+    if "disallowedtools" in fields:
+        return False
+    names = _tool_name_set(fields.get("tools"))
+    if not names or "*" in names:
+        return False
+    return names == set(expected)
 
 
 def _tools_are_exactly_read(fields):
@@ -1018,11 +1067,7 @@ def _tools_are_exactly_read(fields):
     surrounding space. An empty list, an omitted field, *, extra tools, and
     any disallowedTools key are rejected.
     """
-    if not isinstance(fields, dict) or "tools" not in fields:
-        return False
-    if "disallowedtools" in fields:
-        return False
-    return _tool_name_set(fields.get("tools")) == {"Read"}
+    return _tools_are_exactly(fields, frozenset({"Read"}))
 
 
 def _project_agent_is_user_definition(project, project_file, user_file):
@@ -1142,6 +1187,66 @@ def planner_definition_status(payload, planner_type):
     if status != "ok":
         return "PLANNER_DEFINITION_INVALID"
     return "ok"
+
+
+def _resolve_payload_project(payload_or_project):
+    """Project path from a payload dict, a project string, or the usual fallbacks."""
+    if isinstance(payload_or_project, str) and payload_or_project.strip():
+        text = os.path.expanduser(payload_or_project.strip().replace("\\", "/"))
+        if not os.path.isabs(text):
+            base = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+            text = os.path.join(base, text)
+        return os.path.realpath(text)
+    return _agent_project(payload_or_project if isinstance(payload_or_project, dict) else {})
+
+
+def reviewer_definition_status(name, expected_tools, payload_or_project=None, model="opus"):
+    """ok, shadowed, invalid, or missing for a pinned reviewer agent.
+
+    The user file ~/.claude/agents/<name>.md must be a regular file whose
+    strict frontmatter has name equal to <name>, model matching `model`
+    (opus by default) and tools resolving to exactly expected_tools. A
+    distinct project file or a plugin agent of the same name shadows it.
+    A project that is the user home is not a shadow.
+    """
+    if not isinstance(name, str) or not _AGENT_TYPE_RE.fullmatch(name):
+        return "invalid"
+    if isinstance(expected_tools, set):
+        expected_tools = frozenset(expected_tools)
+    if not isinstance(expected_tools, frozenset) or not expected_tools:
+        return "invalid"
+    if model not in ("opus", "sonnet"):
+        return "invalid"
+    project = _resolve_payload_project(payload_or_project)
+    project_file = os.path.join(project, ".claude", "agents", name + ".md")
+    user_file = os.path.join(os.path.expanduser("~"), ".claude", "agents", name + ".md")
+    if os.path.lexists(project_file) and not _project_agent_is_user_definition(
+        project, project_file, user_file,
+    ):
+        return "shadowed"
+    if _plugin_agent_named(name):
+        return "shadowed"
+    try:
+        info = os.lstat(user_file)
+    except OSError:
+        return "missing"
+    if not stat.S_ISREG(info.st_mode):
+        return "invalid"
+    status, fields = _read_strict_frontmatter(user_file)
+    if status != "ok" or not isinstance(fields, dict):
+        return "invalid"
+    if fields.get("name") != name:
+        return "invalid"
+    if fields.get("model") != model or not _tools_are_exactly(fields, expected_tools):
+        return "invalid"
+    return "ok"
+
+
+def sonnet_reviewer_definition_status(name, expected_tools, payload_or_project=None):
+    """ok, shadowed, invalid, or missing for a pinned sonnet reviewer."""
+    return reviewer_definition_status(
+        name, expected_tools, payload_or_project, model="sonnet",
+    )
 
 
 _AGENT_CALL_RE = re.compile(r"\bagent\s*\(")
