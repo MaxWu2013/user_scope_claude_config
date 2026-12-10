@@ -7,6 +7,7 @@ HOME and the ledger are temp paths, so the live switch and ledger are never writ
 
 import datetime
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -1456,6 +1457,42 @@ def test_sweep(suite):
     finally:
         world.close()
 
+    world = World()
+    try:
+        policy = shipped_dict()
+        limits = lane.effective_lane_limits(policy)
+        ttl = int(limits["review_grant_ttl_seconds"])
+        now = utc_ts(2026, 12, 10, 16, 30, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                insert_batch(conn, "g3-lease", "sess-g3", "APPROVED", now, now + 600)
+                insert_item(conn, "g3-lease", 1, "GRANTED", now, lease_expires=now - 1)
+                insert_batch(conn, "g3-created", "sess-g3", "APPROVED", now - ttl - 10, now + 600)
+                insert_item(conn, "g3-created", 1, "GRANTED", now)
+                insert_batch(conn, "g3-live-lease", "sess-g3", "APPROVED", now - ttl - 10, now + 600)
+                insert_item(conn, "g3-live-lease", 1, "GRANTED", now, lease_expires=now + 60)
+                insert_batch(conn, "g3-live-created", "sess-g3", "APPROVED", now, now + 600)
+                insert_item(conn, "g3-live-created", 1, "GRANTED", now)
+                lane.sweep_lane(conn, policy, now)
+                states = {
+                    row["batch_id"]: row["state"]
+                    for row in conn.execute(
+                        "SELECT batch_id, state FROM review_items"
+                    )
+                }
+        suite.check(
+            "G3",
+            "NULL grant_expires falls back to lease_expires, then batch created + ttl",
+            states.get("g3-lease") == "GRANT_EXPIRED"
+            and states.get("g3-created") == "GRANT_EXPIRED"
+            and states.get("g3-live-lease") == "GRANTED"
+            and states.get("g3-live-created") == "GRANTED",
+            str(states),
+        )
+    finally:
+        world.close()
+
 
 def enable_lane(world):
     path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
@@ -1489,6 +1526,19 @@ def last_json(text):
         return json.loads(lines[-1])
     except json.JSONDecodeError:
         return None
+
+
+def post_decision_text(result, payload=None):
+    spec = importlib.util.spec_from_file_location(
+        "opus_post_decision_text_lane", ROOT / "opus-arbitration-post.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod._decision_text(result, payload)
+
+
+def open_request_ids():
+    return {row["request_id"] for row in arb.requests_open()}
 
 
 def sha256_text(text):
@@ -2203,6 +2253,26 @@ def test_cli_s4_fixes(suite):
             "code=%s body=%s before=%s after=%s" % (code, body, before_f4, after_f4),
         )
 
+        f5_path = world.root / "f5-short-read.bin"
+        f5_blob = b"abcdefghij" * 40
+        f5_path.write_bytes(f5_blob)
+        real_read = os.read
+
+        def short_read(fd, n):
+            return real_read(fd, 1 if n > 0 else 0)
+
+        os.read = short_read
+        try:
+            got = lane._read_regular_file(str(f5_path), limit=65536)
+        finally:
+            os.read = real_read
+        suite.check(
+            "F5",
+            "short os.read chunks still return the full file",
+            got == f5_blob,
+            "got=%s" % (None if got is None else len(got),),
+        )
+
         f6_dir, f6_digest = write_bundle(world.root, "owner/name", 54, base, head)
         shared = world.root / "shared.diff"
         diff_path = Path(f6_dir) / "pr.diff"
@@ -2616,12 +2686,17 @@ def test_batch_decision_ingest(suite):
         req_id, b_id, tu_id, _code, _out = request_running_batch(
             world, sess, three_items(world, 243),
         )
-        arb.ingest_judge_result(completed_judge_payload(
+        quota_result = arb.ingest_judge_result(completed_judge_payload(
             req_id, tu_id, sess, "ESCALATE", "review-items:1,2,3",
         ))
         batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
         granted = [row for row in item_rows if row["state"] == "GRANTED"]
         quota = [row for row in item_rows if row["outcome"] == "quota"]
+        req_state = None
+        with arb._db() as conn:
+            req_state = conn.execute(
+                "SELECT state FROM requests WHERE request_id=?", (req_id,)
+            ).fetchone()["state"]
         suite.check(
             "R14",
             "daily budget 1 across two sessions rejects the rest as quota",
@@ -2629,14 +2704,25 @@ def test_batch_decision_ingest(suite):
             and batch["state"] == "DENIED"
             and len(granted) == 0
             and len(quota) == 3
-            and grants == [],
-            "batch=%s granted=%s quota=%s budget=%s"
+            and grants == []
+            and quota_result.get("decision") == "STOP"
+            and quota_result.get("reason") == "review_quota"
+            and req_state == "JUDGED_STOP",
+            "batch=%s granted=%s quota=%s budget=%s result=%s req=%s"
             % (
                 None if batch is None else batch["state"],
                 len(granted),
                 len(quota),
                 len(budget),
+                quota_result.get("decision"),
+                req_state,
             ),
+        )
+        suite.check(
+            "G1",
+            "all-quota request is JUDGED_STOP and not in requests_open",
+            req_state == "JUDGED_STOP" and req_id not in open_request_ids(),
+            "req=%s open=%s" % (req_state, req_id in open_request_ids()),
         )
 
         reset_enabled_lane(world)
@@ -2694,14 +2780,16 @@ def test_batch_decision_ingest(suite):
         suite.check(
             "OFF",
             "lane off at ingest denies the batch and reserves nothing",
-            result.get("decision") == "ESCALATE"
-            and req_state == "JUDGED_ESCALATE"
+            result.get("decision") == "STOP"
+            and result.get("reason") == "review_lane_off"
+            and req_state == "JUDGED_STOP"
+            and req_id not in open_request_ids()
             and batch is not None
             and batch["state"] == "DENIED"
             and all(row["state"] == "REJECTED" and row["outcome"] == "lane_off" for row in item_rows)
             and after_budget == before_budget
             and grants == [],
-            "result=%s req=%s batch=%s items=%s budget=%s/%s"
+            "result=%s req=%s batch=%s items=%s budget=%s/%s open=%s"
             % (
                 result.get("decision"),
                 req_state,
@@ -2709,6 +2797,7 @@ def test_batch_decision_ingest(suite):
                 [row["outcome"] for row in item_rows],
                 before_budget,
                 after_budget,
+                req_id in open_request_ids(),
             ),
         )
 
@@ -2795,6 +2884,90 @@ def test_batch_decision_ingest(suite):
                 None if batch is None else batch["state"],
                 item_state,
             ),
+        )
+
+        set_lane_limits(world, max_reviews_per_day=40, max_batches_per_session=8)
+        fg_sess = "sess-g2-fg"
+        fg_req, fg_batch, fg_tu, _code, _out = request_running_batch(
+            world, fg_sess, three_items(world, 290),
+        )
+        fg_result = arb.ingest_judge_result(completed_judge_payload(
+            fg_req, fg_tu, fg_sess, "ESCALATE", "review-items:1,3",
+        ))
+        fg_text = post_decision_text(fg_result)
+        hb_text = post_decision_text(handed)
+        for label, text in (("foreground", fg_text), ("handback", hb_text)):
+            suite.check(
+                "G2",
+                "%s path renders REVIEW_BATCH_APPROVED without global escalate wording" % label,
+                "REVIEW_BATCH_APPROVED" in text
+                and "granted=1,3" in text
+                and "2(not_approved)" in text
+                and "one-use grant" not in text
+                and "ARBITRATION-GRANT" not in text
+                and "decision=ESCALATE" not in text
+                and "launch the worker with grant" not in text,
+                text[:360],
+            )
+
+        close_sess = "sess-g1-close"
+        close_req, close_batch, close_tu, _code, _out = request_running_batch(
+            world, close_sess, three_items(world, 300),
+        )
+        arb.ingest_judge_result(completed_judge_payload(
+            close_req, close_tu, close_sess, "ESCALATE", "review-items:1,3",
+        ))
+        suite.check(
+            "G1",
+            "granted request stays open in JUDGED_ESCALATE while items are live",
+            close_req in open_request_ids(),
+            "open=%s" % (close_req in open_request_ids(),),
+        )
+        policy = lane.load_lane_policy()
+        now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                conn.execute(
+                    "UPDATE review_items SET grant_expires=? WHERE batch_id=? AND state='GRANTED'",
+                    (now - 1, close_batch),
+                )
+                lane.sweep_lane(conn, policy, now)
+                batch_state = conn.execute(
+                    "SELECT state FROM review_batches WHERE batch_id=?",
+                    (close_batch,),
+                ).fetchone()["state"]
+                req_state = conn.execute(
+                    "SELECT state FROM requests WHERE request_id=?",
+                    (close_req,),
+                ).fetchone()["state"]
+        suite.check(
+            "G1",
+            "sweep_lane closes a finished batch and expires the request",
+            batch_state == "CLOSED"
+            and req_state == "EXPIRED"
+            and close_req not in open_request_ids(),
+            "batch=%s req=%s open=%s" % (batch_state, req_state, close_req in open_request_ids()),
+        )
+        global_policy = arb.load_policy()
+        now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute(
+                    "UPDATE requests SET created=? WHERE request_id=?",
+                    (now - 8 * 86400, close_req),
+                )
+                conn.execute("DELETE FROM meta WHERE key='last_purge'")
+                arb._purge(conn, now, global_policy)
+                leftover = conn.execute(
+                    "SELECT 1 FROM requests WHERE request_id=?",
+                    (close_req,),
+                ).fetchone()
+        suite.check(
+            "G1",
+            "EXPIRED review-batch request is purged after retention",
+            leftover is None,
+            "leftover=%s" % leftover,
         )
 
         now = utc_ts(2026, 12, 10, 20, 0, 0)

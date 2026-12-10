@@ -130,6 +130,9 @@ def _decision_text(result, payload=None):
             "continue without Opus or report the blocker. Do not relaunch the judge for this request."
             % (request_id, reason)
         )
+    batch_text = result.get("review_batch_text")
+    if isinstance(batch_text, str) and batch_text:
+        return batch_text
     decision = result.get("decision")
     if decision == "CONTINUE":
         return (

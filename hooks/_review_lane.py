@@ -59,6 +59,13 @@ _BOOL_KEYS = (
 )
 _STR_KEYS = ("reviewer_agent_type", "sonnet_reviewer_agent_type")
 _BATCH_EXPIRE_STATES = ("REQUESTED", "JUDGE_PENDING")
+_ITEM_TERMINAL = frozenset({
+    "REJECTED",
+    "COMPLETED",
+    "FAILED",
+    "LEASE_EXPIRED",
+    "GRANT_EXPIRED",
+})
 _BUDGET_COUNTED = ("RESERVED", "CONSUMED")
 
 
@@ -430,17 +437,25 @@ def active_leases(conn, session_id, now):
 def sweep_lane(conn, policy, now):
     """Expire unused grants, leases, pending batches and stale pending_stop rows.
 
-    GRANTED items store grant expiry in grant_expires. A later launch stores the
-    run lease in lease_expires.
+    GRANTED items store grant expiry in grant_expires. Legacy rows may have a
+    NULL grant_expires: lease_expires is the fallback, then the parent batch
+    created + review_grant_ttl_seconds (review_items has no created column).
+    A later launch stores the run lease in lease_expires. When every item of
+    an APPROVED batch is terminal, the batch becomes CLOSED and its request
+    EXPIRED.
     """
     _require_tx(conn)
     limits = effective_lane_limits(policy) if isinstance(policy, dict) else {}
     lease_seconds = limits.get("review_lease_seconds") or 1800
+    grant_ttl = limits.get("review_grant_ttl_seconds") or 1800
 
     granted = conn.execute(
-        """SELECT batch_id, item_no FROM review_items
-           WHERE state='GRANTED' AND grant_expires IS NOT NULL AND grant_expires < ?""",
-        (now,),
+        """SELECT i.batch_id AS batch_id, i.item_no AS item_no
+           FROM review_items i
+           JOIN review_batches b ON b.batch_id = i.batch_id
+           WHERE i.state='GRANTED'
+             AND COALESCE(i.grant_expires, i.lease_expires, b.created + ?) < ?""",
+        (grant_ttl, now),
     ).fetchall()
     for row in granted:
         conn.execute(
@@ -504,8 +519,37 @@ def sweep_lane(conn, policy, now):
             extra={"batch_id": row["batch_id"], "from_state": row["state"]},
         )
 
+    _close_finished_batches(conn, now)
+
     cutoff = now - lease_seconds
     conn.execute("DELETE FROM review_pending_stop WHERE ts < ?", (cutoff,))
+
+
+def _close_finished_batches(conn, now):
+    """CLOSED + request EXPIRED when every item of an APPROVED batch is terminal."""
+    rows = conn.execute(
+        "SELECT batch_id, request_id FROM review_batches WHERE state='APPROVED'",
+    ).fetchall()
+    for row in rows:
+        items = conn.execute(
+            "SELECT state FROM review_items WHERE batch_id=?",
+            (row["batch_id"],),
+        ).fetchall()
+        if not items:
+            continue
+        if any(item["state"] not in _ITEM_TERMINAL for item in items):
+            continue
+        _set_batch_state(conn, row["batch_id"], "CLOSED", now)
+        request_id = row["request_id"]
+        if not request_id:
+            continue
+        found = conn.execute(
+            "SELECT state FROM requests WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        if found is None or found["state"] in arb._TERMINAL:
+            continue
+        arb._transition(conn, request_id, "EXPIRED")
 
 
 def _batch_session(conn, batch_id):
@@ -1224,7 +1268,7 @@ def _item_binding_digest(
 
 
 def _set_batch_state(conn, batch_id, state, now, expires=None):
-    if state in ("DENIED", "FAILED_CLOSED"):
+    if state in ("DENIED", "FAILED_CLOSED", "CLOSED"):
         conn.execute(
             "UPDATE review_batches SET state=?, closed=? WHERE batch_id=?",
             (state, now, batch_id),
@@ -1251,11 +1295,50 @@ def _reject_proposed(conn, batch_id, item_nos, reason):
         )
 
 
+def _review_batch_approved_text(batch_id, granted_csv, rejected_csv, reviewer_type):
+    return (
+        "REVIEW_BATCH_APPROVED batch=%s granted=%s rejected=%s — launch each granted item with "
+        'Agent(subagent_type="%s", prompt starting "REVIEW-GRANT batch=… item=… repo=… pr=… '
+        'base=… head=… inputs=… digest=…")'
+        % (batch_id, granted_csv, rejected_csv, reviewer_type)
+    )
+
+
+def _review_batch_denied_text(batch_id, reason):
+    return (
+        "REVIEW_BATCH_DENIED batch=%s reason=%s — use sonnet-pr-reviewer or review yourself"
+        % (batch_id, reason)
+    )
+
+
+def _stop_denied_result(conn, request, fields, reason, batch_id):
+    """ESCALATE with no grant: JUDGE_RUNNING → JUDGED_STOP, like global quota."""
+    request_id = request["request_id"]
+    arb._transition(conn, request_id, "JUDGED_STOP", decision=reason)
+    arb._event(
+        conn,
+        "judge_decided",
+        request_id=request_id,
+        extra={"decision": "STOP", "reason": reason},
+    )
+    text = _review_batch_denied_text(batch_id, reason)
+    return arb._result(
+        "STOP",
+        reason=reason,
+        review_batch="DENIED",
+        review_batch_text=text,
+        batch_id=batch_id,
+        **fields,
+    )
+
+
 def apply_batch_decision(conn, request, decision, now):
     """Ingest a REVIEW_BATCH judge decision inside the caller's _Tx.
 
-    Lane grants live only on review_items. The request ends JUDGED_* /
-    FAILED_CLOSED and never GRANT_READY, so global worker counters are unchanged.
+    Lane grants live only on review_items. A grant leaves the request in
+    JUDGED_ESCALATE until sweep_lane closes the batch (EXPIRED). Lane-off or
+    all-quota ends JUDGED_STOP. Never GRANT_READY, so global worker counters
+    stay unchanged.
     """
     _require_tx(conn)
     ensure_lane_schema(conn)
@@ -1313,7 +1396,9 @@ def apply_batch_decision(conn, request, decision, now):
                 "rejected": len(all_nos),
             },
         )
-        return _finish_judged()
+        if chosen in ("CONTINUE", "RETRY", "STOP"):
+            return _finish_judged()
+        return _stop_denied_result(conn, request, fields, "review_lane_off", batch_id)
 
     if chosen in ("CONTINUE", "RETRY", "STOP"):
         _reject_proposed(conn, batch_id, all_nos, "judge_" + chosen)
@@ -1414,11 +1499,32 @@ def apply_batch_decision(conn, request, decision, now):
             "rejected": len(all_nos) - granted_n,
         },
     )
+    if granted_n < 1:
+        return _stop_denied_result(conn, request, fields, "review_quota", batch_id)
+    rejected_map = {}
+    for item_no in quota_rejected:
+        rejected_map[item_no] = "quota"
+    for item_no in not_approved:
+        rejected_map[item_no] = "not_approved"
+    granted_csv = ",".join(str(n) for n in reserved)
+    rejected_csv = ",".join(
+        "%s(%s)" % (n, rejected_map[n]) for n in all_nos if n in rejected_map
+    )
+    text = _review_batch_approved_text(batch_id, granted_csv, rejected_csv, reviewer_type)
     arb._transition(conn, request_id, "JUDGED_ESCALATE", decision="ESCALATE")
     arb._event(
         conn, "judge_decided", request_id=request_id, extra={"decision": "ESCALATE"},
     )
-    return arb._result("ESCALATE", None, ttl=ttl, pending=False, **fields)
+    return arb._result(
+        "ESCALATE",
+        None,
+        ttl=ttl,
+        pending=False,
+        review_batch="APPROVED",
+        review_batch_text=text,
+        batch_id=batch_id,
+        **fields,
+    )
 
 
 def _item_states(conn, batch_id):
