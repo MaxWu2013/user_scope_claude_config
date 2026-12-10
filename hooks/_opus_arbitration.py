@@ -1057,17 +1057,22 @@ _NOT_UNJUDGED_REPLAN = (
 )
 
 
+# Batch-judge rows use max_batch_judgments_per_session, not the global cap.
+_NOT_REVIEW_BATCH = "AND IFNULL(candidate_type,'')!='REVIEW_BATCH'"
+
+
 def _judgment_blocked(conn, limits, session_id, task_id):
     not_replan = _NOT_UNJUDGED_REPLAN
+    not_lane = _NOT_REVIEW_BATCH
     session_n = conn.execute(
         "SELECT COUNT(*) AS n FROM requests WHERE session_id=? AND IFNULL(state,'')!='CANCELLED' "
-        + not_replan,
+        + not_replan + " " + not_lane,
         (session_id,),
     ).fetchone()["n"]
     task_n = conn.execute(
         """SELECT COUNT(*) AS n FROM requests
            WHERE session_id=? AND task_id=? AND IFNULL(state,'')!='CANCELLED' """
-        + not_replan,
+        + not_replan + " " + not_lane,
         (session_id, task_id),
     ).fetchone()["n"]
     if session_n >= limits["max_judgments_per_session"]:
@@ -1134,8 +1139,13 @@ def register_candidate(
     replan_cap=None,
     surface_line=None,
     context_extra=None,
+    conn=None,
 ):
-    """Return the open request for this key, a new one, or QUOTA_EXHAUSTED."""
+    """Return the open request for this key, a new one, or QUOTA_EXHAUSTED.
+
+    conn, when given, must already be inside the caller's _Tx. The caller is
+    responsible for _sweep. skip_judgment_quota skips the global judgment cap.
+    """
     policy = load_policy()
     if policy is None or not policy.get("enabled") or read_switch() != "active":
         return {"ok": False, "reason": "DISABLED", "request": None}
@@ -1159,101 +1169,107 @@ def register_candidate(
     if isinstance(context_extra, dict):
         for extra_key, extra_value in context_extra.items():
             context[str(extra_key)] = extra_value
-    with _db() as conn:
-        with _Tx(conn):
-            now = time.time()
-            _sweep(conn, now)
-            existing = conn.execute(
-                "SELECT * FROM requests WHERE candidate_key=?", (key,)
-            ).fetchone()
-            if existing is not None and existing["state"] not in _TERMINAL:
-                if mark_stage is not None:
-                    _mark_stage_needs_judgment(conn, mark_stage)
-                _event(conn, "candidate_deduped", request_id=existing["request_id"])
-                return {"ok": True, "created": False, "request": _request_dict(existing), "reason": None}
-            if existing is not None:
-                decided = existing["decision"] or existing["state"]
-                _event(
-                    conn,
-                    "already_decided",
-                    request_id=existing["request_id"],
-                    extra={"decision": decided},
-                )
-                return {
-                    "ok": False,
-                    "reason": "ALREADY_DECIDED",
-                    "decision": decided,
-                    "request": _request_dict(existing),
-                }
-            if type(replan_cap) is int:
-                counted = conn.execute(
-                    """SELECT COUNT(*) AS n FROM requests
-                       WHERE plan_task_id=? AND candidate_type='REPLAN_REQUEST'
-                         AND IFNULL(state,'')!='CANCELLED'""",
-                    (plan_task_id if isinstance(plan_task_id, str) and plan_task_id else task_id,),
-                ).fetchone()["n"]
-                if counted >= replan_cap:
-                    if mark_stage is not None:
-                        _mark_stage_needs_judgment(conn, mark_stage)
-                    if isinstance(surface_line, str) and surface_line:
-                        _queue_surface(conn, session_id, surface_line)
-                    _event(
-                        conn,
-                        "replan_limit",
-                        session_id=session_id,
-                        task_id=task_id,
-                        extra={"reason": "replan_limit"},
-                    )
-                    return {"ok": False, "reason": "REPLAN_BLOCKED", "request": None}
-            limits = effective_limits(policy)
-            candidate_expires = now + _candidate_ttl(policy)
-            if not skip_judgment_quota and _judgment_blocked(conn, limits, session_id, task_id):
-                _event(
-                    conn,
-                    "quota_exhausted",
-                    session_id=session_id,
-                    task_id=task_id,
-                    trigger=trigger,
-                    extra={"reason": "QUOTA_EXHAUSTED"},
-                )
-                return {"ok": False, "reason": "QUOTA_EXHAUSTED", "request": None}
-            request_id = "esc-" + secrets.token_hex(8)
-            stored_project = project if isinstance(project, str) else ""
-            stored_type = candidate_type if isinstance(candidate_type, str) and candidate_type else "EXECUTOR_ESCALATION"
-            stored_plan_task = plan_task_id if isinstance(plan_task_id, str) and plan_task_id else None
-            conn.execute(
-                """INSERT INTO requests (
-                       request_id, session_id, project, task_id, candidate_key, trigger, reason_code,
-                       requester_agent_type, state, pending_digest, pending_summary,
-                       created, updated, expires, context_json, candidate_type, plan_task_id
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    request_id,
-                    session_id,
-                    stored_project,
-                    task_id,
-                    key,
-                    trigger,
-                    reason_code,
-                    requester_agent_type,
-                    "CANDIDATE",
-                    pending_digest,
-                    redact(summary or "", 200),
-                    now,
-                    now,
-                    candidate_expires,
-                    json.dumps(context, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
-                    stored_type,
-                    stored_plan_task,
-                ),
-            )
-            _event(conn, "candidate_registered", request_id=request_id, extra={"summary": redact(summary or "", 200)})
+
+    def _body(conn, now):
+        existing = conn.execute(
+            "SELECT * FROM requests WHERE candidate_key=?", (key,)
+        ).fetchone()
+        if existing is not None and existing["state"] not in _TERMINAL:
             if mark_stage is not None:
                 _mark_stage_needs_judgment(conn, mark_stage)
-            if follow_state == "REPLAN_PENDING":
-                _transition(conn, request_id, "REPLAN_PENDING")
-            row = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
-            return {"ok": True, "created": True, "request": _request_dict(row), "reason": None}
+            _event(conn, "candidate_deduped", request_id=existing["request_id"])
+            return {"ok": True, "created": False, "request": _request_dict(existing), "reason": None}
+        if existing is not None:
+            decided = existing["decision"] or existing["state"]
+            _event(
+                conn,
+                "already_decided",
+                request_id=existing["request_id"],
+                extra={"decision": decided},
+            )
+            return {
+                "ok": False,
+                "reason": "ALREADY_DECIDED",
+                "decision": decided,
+                "request": _request_dict(existing),
+            }
+        if type(replan_cap) is int:
+            counted = conn.execute(
+                """SELECT COUNT(*) AS n FROM requests
+                   WHERE plan_task_id=? AND candidate_type='REPLAN_REQUEST'
+                     AND IFNULL(state,'')!='CANCELLED'""",
+                (plan_task_id if isinstance(plan_task_id, str) and plan_task_id else task_id,),
+            ).fetchone()["n"]
+            if counted >= replan_cap:
+                if mark_stage is not None:
+                    _mark_stage_needs_judgment(conn, mark_stage)
+                if isinstance(surface_line, str) and surface_line:
+                    _queue_surface(conn, session_id, surface_line)
+                _event(
+                    conn,
+                    "replan_limit",
+                    session_id=session_id,
+                    task_id=task_id,
+                    extra={"reason": "replan_limit"},
+                )
+                return {"ok": False, "reason": "REPLAN_BLOCKED", "request": None}
+        limits = effective_limits(policy)
+        candidate_expires = now + _candidate_ttl(policy)
+        if not skip_judgment_quota and _judgment_blocked(conn, limits, session_id, task_id):
+            _event(
+                conn,
+                "quota_exhausted",
+                session_id=session_id,
+                task_id=task_id,
+                trigger=trigger,
+                extra={"reason": "QUOTA_EXHAUSTED"},
+            )
+            return {"ok": False, "reason": "QUOTA_EXHAUSTED", "request": None}
+        request_id = "esc-" + secrets.token_hex(8)
+        stored_project = project if isinstance(project, str) else ""
+        stored_type = candidate_type if isinstance(candidate_type, str) and candidate_type else "EXECUTOR_ESCALATION"
+        stored_plan_task = plan_task_id if isinstance(plan_task_id, str) and plan_task_id else None
+        conn.execute(
+            """INSERT INTO requests (
+                   request_id, session_id, project, task_id, candidate_key, trigger, reason_code,
+                   requester_agent_type, state, pending_digest, pending_summary,
+                   created, updated, expires, context_json, candidate_type, plan_task_id
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                request_id,
+                session_id,
+                stored_project,
+                task_id,
+                key,
+                trigger,
+                reason_code,
+                requester_agent_type,
+                "CANDIDATE",
+                pending_digest,
+                redact(summary or "", 200),
+                now,
+                now,
+                candidate_expires,
+                json.dumps(context, sort_keys=True, ensure_ascii=False, separators=(",", ":")),
+                stored_type,
+                stored_plan_task,
+            ),
+        )
+        _event(conn, "candidate_registered", request_id=request_id, extra={"summary": redact(summary or "", 200)})
+        if mark_stage is not None:
+            _mark_stage_needs_judgment(conn, mark_stage)
+        if follow_state == "REPLAN_PENDING":
+            _transition(conn, request_id, "REPLAN_PENDING")
+        row = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
+        return {"ok": True, "created": True, "request": _request_dict(row), "reason": None}
+
+    if conn is not None:
+        return _body(conn, time.time())
+    with _db() as opened:
+        with _Tx(opened):
+            ts = time.time()
+            _sweep(opened, ts)
+            return _body(opened, ts)
 
 
 def _packet_body(request):
@@ -1352,6 +1368,32 @@ def format_candidate_request(request, permission_mode=None):
     )
 
 
+def promote_pending_on_conn(conn, request_id, now, ttl, packet=None):
+    """CANDIDATE → JUDGE_PENDING inside the caller's _Tx. packet overrides the default."""
+    row = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
+    if row is None:
+        return None
+    current = _request_dict(row)
+    if current["state"] != "CANDIDATE":
+        return current
+    if packet is None:
+        packet = build_judge_packet(current)
+    digest = packet_digest(packet)
+    _transition(
+        conn,
+        request_id,
+        "JUDGE_PENDING",
+        packet_digest=digest,
+        packet_text=packet,
+        expires=now + ttl,
+    )
+    pending_extra = {"packet_digest": digest}
+    pending_extra.update(evidence_sizes(current))
+    _event(conn, "judge_pending", request_id=request_id, extra=pending_extra)
+    fresh = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
+    return _request_dict(fresh)
+
+
 def promote_pending(request_id):
     """Move CANDIDATE to JUDGE_PENDING and store the redacted packet."""
     policy = load_policy()
@@ -1362,27 +1404,7 @@ def promote_pending(request_id):
         with _Tx(conn):
             now = time.time()
             _sweep(conn, now)
-            row = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
-            if row is None:
-                return None
-            current = _request_dict(row)
-            if current["state"] != "CANDIDATE":
-                return current
-            packet = build_judge_packet(current)
-            digest = packet_digest(packet)
-            _transition(
-                conn,
-                request_id,
-                "JUDGE_PENDING",
-                packet_digest=digest,
-                packet_text=packet,
-                expires=now + ttl,
-            )
-            pending_extra = {"packet_digest": digest}
-            pending_extra.update(evidence_sizes(current))
-            _event(conn, "judge_pending", request_id=request_id, extra=pending_extra)
-            fresh = conn.execute("SELECT * FROM requests WHERE request_id=?", (request_id,)).fetchone()
-            return _request_dict(fresh)
+            return promote_pending_on_conn(conn, request_id, now, ttl)
 
 
 def plan_task_from_prompt(prompt):

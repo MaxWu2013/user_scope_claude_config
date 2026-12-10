@@ -4,10 +4,14 @@ Reuses the Opus arbitration ledger (same file, same _db/_Tx locking). Does not
 open a second database. Lane entry calls ensure_lane_schema; it is additive.
 """
 
+import hashlib
 import json
 import os
+import re
 import secrets
 import stat
+import sys
+import time
 
 import _opus_arbitration as arb
 from _paths import resolve_routing_mode
@@ -272,11 +276,11 @@ def utc_day(ts):
     return _iso(ts)[:10]
 
 
-def _lane_event(conn, event, session_id=None, extra=None):
+def _lane_event(conn, event, session_id=None, extra=None, request_id=None):
     payload = {"lane": LANE}
     if extra:
         payload.update(extra)
-    _event(conn, event, session_id=session_id, extra=payload)
+    _event(conn, event, request_id=request_id, session_id=session_id, extra=payload)
 
 
 def budget_remaining(conn, limits, session_id, now):
@@ -502,3 +506,666 @@ def _batch_session(conn, batch_id):
     if row is None:
         return None
     return row["session_id"]
+
+
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
+_REQUIRED_BUNDLE = ("meta.json", "pr.diff", "changed_files.txt")
+_DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+
+
+class ReviewCliError(Exception):
+    """CLI failure that must not write ledger rows."""
+
+    def __init__(self, code, reason, status):
+        self.code = code
+        self.reason = reason
+        self.status = status
+        super().__init__(code)
+
+
+def _session_id(explicit=None):
+    """Same source as router-plan: CLAUDE_SESSION_ID, with optional --session."""
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    value = os.environ.get("CLAUDE_SESSION_ID")
+    if not isinstance(value, str):
+        return ""
+    return value
+
+
+def _clip_text(value, limit=200):
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    return arb.redact(value, limit)
+
+
+def _emit(ok, extra, status):
+    body = {"ok": True if ok else False}
+    body.update(extra)
+    print(json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+    return status
+
+
+def _sha256_bytes(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _read_regular_file(path, limit=65536):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        try:
+            blob = os.read(fd, limit + 1)
+        except OSError:
+            return None
+    finally:
+        os.close(fd)
+    if len(blob) > limit:
+        return None
+    return blob
+
+
+def _sonnet_verdict(path):
+    if not isinstance(path, str) or path == "":
+        return ""
+    blob = _read_regular_file(path, 65536)
+    if blob is None:
+        return ""
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeError:
+        return ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return _clip_text(stripped, 200)
+    return ""
+
+
+def _parse_manifest_sha256(text):
+    listed = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line == "":
+            continue
+        match = _MANIFEST_LINE_RE.fullmatch(raw.rstrip("\n"))
+        if match is None:
+            return None, "manifest line is not sha256sum format"
+        digest, name = match.group(1), match.group(2)
+        if name.startswith("/") or name.startswith("\\") or ".." in name.split("/"):
+            return None, "manifest path is not a relative file"
+        if name in listed:
+            return None, "duplicate manifest path"
+        listed[name] = digest
+    return listed, None
+
+
+def _walk_files(root):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(dirnames)
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            found.append(rel.replace(os.sep, "/"))
+    return found
+
+
+def _input_dir_ok(path):
+    if not isinstance(path, str) or path == "" or not os.path.isabs(path):
+        return False, "input_dir is not an absolute path"
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False, "input_dir does not exist"
+    if stat.S_ISLNK(info.st_mode):
+        return False, "input_dir is a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return False, "input_dir is not a directory"
+    try:
+        real = os.path.realpath(path)
+    except OSError:
+        return False, "input_dir is not a directory"
+    if real != path:
+        return False, "input_dir is a symlink"
+    return True, None
+
+
+def _validate_item(item, seen, max_items):
+    if not isinstance(item, dict):
+        return None, "item is not an object"
+    repo = item.get("repo")
+    if not isinstance(repo, str) or _REPO_RE.fullmatch(repo) is None:
+        return None, "repo does not match owner/name"
+    pr = item.get("pr")
+    if not isinstance(pr, int) or isinstance(pr, bool) or pr < 1:
+        return None, "pr is not a positive integer"
+    pair = (repo, pr)
+    if pair in seen:
+        return None, "duplicate (repo, pr)"
+    seen.add(pair)
+    base_sha = item.get("base_sha")
+    head_sha = item.get("head_sha")
+    if not isinstance(base_sha, str) or _SHA_RE.fullmatch(base_sha) is None:
+        return None, "base_sha is not 40 lowercase hex characters"
+    if not isinstance(head_sha, str) or _SHA_RE.fullmatch(head_sha) is None:
+        return None, "head_sha is not 40 lowercase hex characters"
+    input_dir = item.get("input_dir")
+    ok, reason = _input_dir_ok(input_dir)
+    if not ok:
+        return None, reason
+    claimed = item.get("input_digest")
+    if not isinstance(claimed, str) or _DIGEST_RE.fullmatch(claimed) is None:
+        return None, "input_digest is not 64 lowercase hex characters"
+    manifest_path = os.path.join(input_dir, "MANIFEST.sha256")
+    try:
+        info = os.lstat(manifest_path)
+    except OSError:
+        return None, "MANIFEST.sha256 is missing"
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None, "MANIFEST.sha256 is missing"
+    try:
+        with open(manifest_path, "rb") as handle:
+            manifest_blob = handle.read()
+    except OSError:
+        return None, "MANIFEST.sha256 is missing"
+    actual = _sha256_bytes(manifest_blob)
+    if actual != claimed:
+        return None, "input_digest does not match MANIFEST.sha256"
+    try:
+        listed, parse_reason = _parse_manifest_sha256(manifest_blob.decode("utf-8"))
+    except UnicodeError:
+        return None, "MANIFEST.sha256 is not utf-8"
+    if listed is None:
+        return None, parse_reason
+    for required in _REQUIRED_BUNDLE:
+        if required not in listed:
+            return None, "bundle is missing %s" % required
+    on_disk = _walk_files(input_dir)
+    extra = [name for name in on_disk if name != "MANIFEST.sha256" and name not in listed]
+    if extra:
+        return None, "bundle has a file not listed in MANIFEST.sha256"
+    for name, digest in listed.items():
+        full = os.path.join(input_dir, name)
+        try:
+            info = os.lstat(full)
+        except OSError:
+            return None, "manifest file is missing"
+        if stat.S_ISLNK(info.st_mode):
+            return None, "bundle file is a symlink"
+        if not stat.S_ISREG(info.st_mode):
+            return None, "manifest file is missing"
+        if _sha256_file(full) != digest:
+            return None, "MANIFEST.sha256 does not match bundle file"
+    meta_blob = _read_regular_file(os.path.join(input_dir, "meta.json"), 65536)
+    if meta_blob is None:
+        return None, "meta.json is unreadable"
+    try:
+        meta = json.loads(meta_blob.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None, "meta.json is not JSON"
+    if not isinstance(meta, dict):
+        return None, "meta.json is not JSON"
+    if (
+        meta.get("repo") != repo
+        or meta.get("pr") != pr
+        or meta.get("base_sha") != base_sha
+        or meta.get("head_sha") != head_sha
+    ):
+        return None, "meta.json does not match the item"
+    why = item.get("why_opus")
+    if why is not None and not isinstance(why, str):
+        return None, "why_opus is not a string"
+    sonnet = item.get("sonnet_review")
+    if sonnet is not None and not isinstance(sonnet, str):
+        return None, "sonnet_review is not a string"
+    if len(seen) > max_items:
+        return None, "too many items"
+    return {
+        "repo": _clip_text(repo, 200),
+        "pr": pr,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "input_dir": input_dir,
+        "input_digest": claimed,
+        "why_opus": _clip_text(why or "", 200),
+        "sonnet_review": sonnet or "",
+        "sonnet_verdict": _sonnet_verdict(sonnet) if isinstance(sonnet, str) else "",
+    }, None
+
+
+def validate_manifest(data, max_items):
+    """Return (items, reason). items is None when the manifest is invalid."""
+    if not isinstance(data, dict):
+        return None, "manifest is not an object"
+    if data.get("schema_version") != 1:
+        return None, "schema_version is not 1"
+    items = data.get("items")
+    if not isinstance(items, list):
+        return None, "items is not a list"
+    if len(items) < 1:
+        return None, "items is empty"
+    if not isinstance(max_items, int) or max_items < 1:
+        return None, "max_items_per_batch is invalid"
+    if len(items) > max_items:
+        return None, "too many items"
+    seen = set()
+    out = []
+    for index, raw in enumerate(items):
+        item, reason = _validate_item(raw, seen, max_items)
+        if item is None:
+            return None, reason
+        item["item_no"] = index + 1
+        out.append(item)
+    return out, None
+
+
+def build_review_batch_packet(request, items, remaining):
+    """Existing packet fields plus REVIEW_BATCH items and remaining budget."""
+    obj = arb._packet_body(request)
+    body = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    rows = []
+    for item in items:
+        row = {
+            "item_no": item["item_no"],
+            "repo": item["repo"],
+            "pr": item["pr"],
+            "base_sha": item["base_sha"][:12],
+            "head_sha": item["head_sha"][:12],
+            "input_digest": item["input_digest"][:16],
+            "why_high_tier": _clip_text(item.get("why_opus") or "", 200),
+        }
+        verdict = item.get("sonnet_verdict") or ""
+        if verdict:
+            row["sonnet_verdict"] = _clip_text(verdict, 200)
+        rows.append(row)
+    items_json = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    budget_json = json.dumps(
+        {"day": int(remaining["day"]), "session": int(remaining["session"])},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    text = (
+        "ARBITRATION-PACKET request_id=%s\n%s\n"
+        "candidate_type: %s\n"
+        "requested_capability: %s\n"
+        "review_items: %s\n"
+        "remaining_budget: %s\n"
+        "Return only the decision JSON described in your instructions."
+        % (obj["request_id"], body, "REVIEW_BATCH", "EXECUTOR", items_json, budget_json)
+    )
+    return arb.canonicalize_packet(text)
+
+
+def _read_manifest_file(path):
+    if not isinstance(path, str) or path == "":
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "manifest path is missing", 2)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "manifest file is missing", 2)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "manifest file is missing", 2)
+    try:
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    except OSError:
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "manifest file is missing", 2)
+    try:
+        data = json.loads(blob.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "manifest is not JSON", 2)
+    return data, blob
+
+
+def _batch_quota_blocked(conn, limits, session_id):
+    batch_n = conn.execute(
+        "SELECT COUNT(*) FROM review_batches WHERE session_id=?",
+        (session_id,),
+    ).fetchone()[0]
+    if int(batch_n) >= int(limits["max_batches_per_session"]):
+        return True
+    judge_n = conn.execute(
+        """SELECT COUNT(*) FROM requests
+           WHERE session_id=? AND IFNULL(candidate_type,'')='REVIEW_BATCH'
+             AND IFNULL(state,'')!='CANCELLED'""",
+        (session_id,),
+    ).fetchone()[0]
+    if int(judge_n) >= int(limits["max_batch_judgments_per_session"]):
+        return True
+    return False
+
+
+def _insert_batch_rows(conn, batch_id, session_id, request_id, items, manifest_digest, manifest_json, now, expires):
+    conn.execute(
+        """INSERT INTO review_batches (
+               batch_id, session_id, request_id, state, manifest_digest,
+               manifest_json, item_count, created, expires, closed
+           ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (
+            batch_id,
+            session_id,
+            request_id,
+            "JUDGE_PENDING",
+            manifest_digest,
+            manifest_json,
+            len(items),
+            now,
+            expires,
+            None,
+        ),
+    )
+    for item in items:
+        conn.execute(
+            """INSERT INTO review_items (
+                   batch_id, item_no, repo, pr, base_sha, head_sha, input_dir,
+                   input_digest, state, grant_id, tool_use_id, agent_id,
+                   resolved_model, launched, lease_expires, finished, outcome
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                batch_id,
+                item["item_no"],
+                item["repo"],
+                item["pr"],
+                item["base_sha"],
+                item["head_sha"],
+                item["input_dir"],
+                item["input_digest"],
+                "PROPOSED",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+        )
+
+
+def request_batch(manifest_path, session_id):
+    """Validate the manifest and register one JUDGE_PENDING batch in a single _Tx."""
+    if not isinstance(session_id, str) or session_id == "":
+        raise ReviewCliError("REVIEW_SESSION_REQUIRED", "session id is missing", 2)
+    data, blob = _read_manifest_file(manifest_path)
+    lane_policy = load_lane_policy()
+    global_policy = arb.load_policy()
+    active, why = lane_active(lane_policy, global_policy)
+    max_items = 4
+    if isinstance(lane_policy, dict):
+        limits = effective_lane_limits(lane_policy)
+        max_items = int(limits["max_items_per_batch"])
+    items, reason = validate_manifest(data, max_items)
+    if items is None:
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", reason, 2)
+    manifest_digest = _sha256_bytes(blob)
+    stored = {
+        "schema_version": 1,
+        "reason": _clip_text(data.get("reason") or "", 200),
+        "items": [
+            {
+                "item_no": item["item_no"],
+                "repo": item["repo"],
+                "pr": item["pr"],
+                "base_sha": item["base_sha"],
+                "head_sha": item["head_sha"],
+                "input_dir": item["input_dir"],
+                "input_digest": item["input_digest"],
+                "why_opus": item["why_opus"],
+            }
+            for item in items
+        ],
+    }
+    manifest_json = json.dumps(stored, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    batch_id = "rb-" + secrets.token_hex(8)
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            now = time.time()
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if not isinstance(lane_policy, dict):
+                raise ReviewCliError("REVIEW_LANE_OFF", "lane_disabled", 3)
+            sweep_lane(conn, lane_policy, now)
+            active, why = lane_active(lane_policy, global_policy)
+            if not active:
+                raise ReviewCliError("REVIEW_LANE_OFF", why, 3)
+            limits = effective_lane_limits(lane_policy)
+            if _batch_quota_blocked(conn, limits, session_id):
+                raise ReviewCliError("REVIEW_BATCH_QUOTA", "session batch quota exhausted", 3)
+            remaining = budget_remaining(conn, limits, session_id, now)
+            registered = arb.register_candidate(
+                session_id=session_id,
+                task_id=batch_id,
+                trigger="REVIEW_BATCH",
+                reason_code="REVIEW_BATCH",
+                requester_agent_type="main",
+                summary=_clip_text(data.get("reason") or "review batch", 200),
+                task_summary=_clip_text(data.get("reason") or "review batch", 200),
+                candidate_type="REVIEW_BATCH",
+                key_override="review-batch:" + batch_id,
+                skip_judgment_quota=True,
+                context_extra={"batch_id": batch_id, "item_count": len(items)},
+                conn=conn,
+            )
+            if not registered.get("ok") or not registered.get("created"):
+                raise ReviewCliError(
+                    "REVIEW_LANE_OFF" if registered.get("reason") == "DISABLED" else "REVIEW_BATCH_QUOTA",
+                    registered.get("reason") or "register failed",
+                    3,
+                )
+            request = registered["request"]
+            request_id = request["request_id"]
+            ttl = int(limits["batch_pending_ttl_seconds"])
+            packet = build_review_batch_packet(request, items, remaining)
+            pending = arb.promote_pending_on_conn(conn, request_id, now, ttl, packet=packet)
+            if not isinstance(pending, dict) or pending.get("state") != "JUDGE_PENDING":
+                raise ReviewCliError("REVIEW_BATCH_QUOTA", "judge pending refused", 3)
+            _insert_batch_rows(
+                conn,
+                batch_id,
+                session_id,
+                request_id,
+                items,
+                manifest_digest,
+                manifest_json,
+                now,
+                now + ttl,
+            )
+            _lane_event(
+                conn,
+                "review_batch_requested",
+                session_id=session_id,
+                request_id=request_id,
+                extra={"batch_id": batch_id, "item_count": len(items)},
+            )
+            return {
+                "request_id": request_id,
+                "batch_id": batch_id,
+            }
+
+
+def _item_states(conn, batch_id):
+    rows = conn.execute(
+        """SELECT item_no, repo, pr, state FROM review_items
+           WHERE batch_id=? ORDER BY item_no""",
+        (batch_id,),
+    ).fetchall()
+    return [
+        {
+            "item_no": int(row["item_no"]),
+            "repo": row["repo"],
+            "pr": int(row["pr"]),
+            "state": row["state"],
+        }
+        for row in rows
+    ]
+
+
+def status_payload(session_id):
+    lane_policy = load_lane_policy()
+    global_policy = arb.load_policy()
+    active, why = lane_active(lane_policy, global_policy)
+    limits = effective_lane_limits(lane_policy) if isinstance(lane_policy, dict) else {}
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            now = time.time()
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if isinstance(lane_policy, dict):
+                sweep_lane(conn, lane_policy, now)
+            remaining = {"session": 0, "day": 0}
+            leases = 0
+            batches = []
+            if isinstance(lane_policy, dict) and session_id:
+                remaining = budget_remaining(conn, limits, session_id, now)
+                leases = active_leases(conn, session_id, now)
+                rows = conn.execute(
+                    """SELECT batch_id, state, item_count, created, expires
+                       FROM review_batches WHERE session_id=? ORDER BY created""",
+                    (session_id,),
+                ).fetchall()
+                for row in rows:
+                    batches.append(
+                        {
+                            "batch_id": row["batch_id"],
+                            "item_count": int(row["item_count"] or 0),
+                            "items": _item_states(conn, row["batch_id"]),
+                            "state": row["state"],
+                        }
+                    )
+            return {
+                "active_leases": int(leases),
+                "batches": batches,
+                "budget": {
+                    "day": int(remaining.get("day") or 0),
+                    "session": int(remaining.get("session") or 0),
+                },
+                "lane": {"active": bool(active), "reason": why},
+                "limits": {key: int(limits[key]) for key in sorted(limits)},
+                "session_id": session_id,
+            }
+
+
+def list_payload(day):
+    if not isinstance(day, str) or _DAY_RE.fullmatch(day) is None:
+        raise ReviewCliError("REVIEW_MANIFEST_INVALID", "day is not YYYY-MM-DD", 2)
+    lane_policy = load_lane_policy()
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            now = time.time()
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if isinstance(lane_policy, dict):
+                sweep_lane(conn, lane_policy, now)
+            rows = conn.execute(
+                """SELECT batch_id, session_id, state, item_count, created
+                   FROM review_batches ORDER BY created""",
+            ).fetchall()
+            batches = []
+            for row in rows:
+                if utc_day(row["created"]) != day:
+                    continue
+                batches.append(
+                    {
+                        "batch_id": row["batch_id"],
+                        "item_count": int(row["item_count"] or 0),
+                        "session_id": row["session_id"],
+                        "state": row["state"],
+                    }
+                )
+            return {"batches": batches, "day": day}
+
+
+def _usage():
+    print(
+        "usage: review-batch request --manifest <path> [--session <id>] | "
+        "status [--session <id>] | list [--day YYYY-MM-DD]",
+        flush=True,
+    )
+    return _emit(False, {"code": "USAGE", "reason": "usage"}, 2)
+
+
+def _flag(args, name):
+    if name not in args:
+        return None, args
+    index = args.index(name)
+    if index + 1 >= len(args):
+        return None, None
+    value = args[index + 1]
+    rest = args[:index] + args[index + 2:]
+    return value, rest
+
+
+def _cli(argv):
+    args = list(argv[1:])
+    if not args:
+        return _usage()
+    command = args[0]
+    rest = args[1:]
+    if command == "request":
+        manifest, rest = _flag(rest, "--manifest")
+        if rest is None:
+            return _usage()
+        session, rest = _flag(rest, "--session")
+        if rest is None or rest:
+            return _usage()
+        if not manifest:
+            return _usage()
+        result = request_batch(manifest, _session_id(session))
+        print(
+            "ARBITRATION_REQUIRED request_id=%s batch=%s"
+            % (result["request_id"], result["batch_id"])
+        )
+        return _emit(
+            True,
+            {"batch_id": result["batch_id"], "request_id": result["request_id"]},
+            0,
+        )
+    if command == "status":
+        session, rest = _flag(rest, "--session")
+        if rest is None or rest:
+            return _usage()
+        payload = status_payload(_session_id(session))
+        return _emit(True, payload, 0)
+    if command == "list":
+        day, rest = _flag(rest, "--day")
+        if rest is None or rest:
+            return _usage()
+        if day is None:
+            day = utc_day(time.time())
+        payload = list_payload(day)
+        return _emit(True, payload, 0)
+    return _usage()
+
+
+def cli_main(argv):
+    try:
+        return _cli(argv)
+    except ReviewCliError as exc:
+        return _emit(False, {"code": exc.code, "reason": exc.reason}, exc.status)
+    except Exception:
+        return _emit(False, {"code": "REVIEW_LANE_ERROR", "reason": "internal error"}, 1)

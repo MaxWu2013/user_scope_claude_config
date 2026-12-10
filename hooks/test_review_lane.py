@@ -6,12 +6,15 @@ HOME and the ledger are temp paths, so the live switch and ledger are never writ
 """
 
 import datetime
+import hashlib
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -29,7 +32,9 @@ ENV_KEYS = (
     "CLAUDE_ROUTING",
     "CLAUDE_ROUTING_MODE",
     "CLAUDE_ROUTING_UNATTENDED",
+    "CLAUDE_SESSION_ID",
 )
+CLI = ROOT / "bin" / "review-batch"
 
 
 class Suite:
@@ -1449,6 +1454,489 @@ def test_sweep(suite):
         world.close()
 
 
+def enable_lane(world):
+    path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["enabled"] = True
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def run_cli(argv, session=None):
+    old = os.environ.get("CLAUDE_SESSION_ID")
+    if session is not None:
+        os.environ["CLAUDE_SESSION_ID"] = session
+    buf = io.StringIO()
+    try:
+        with redirect_stdout(buf):
+            code = lane.cli_main(["review-batch"] + list(argv))
+    finally:
+        if session is not None:
+            if old is None:
+                os.environ.pop("CLAUDE_SESSION_ID", None)
+            else:
+                os.environ["CLAUDE_SESSION_ID"] = old
+    return code, buf.getvalue()
+
+
+def last_json(text):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        return json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def write_bundle(root, repo, pr, base_sha, head_sha, files=None, mutate=None):
+    name = "%s-%s" % (repo.replace("/", "-"), pr)
+    input_dir = Path(root) / name
+    input_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "meta.json": json.dumps(
+            {
+                "repo": repo,
+                "pr": pr,
+                "base_sha": base_sha,
+                "head_sha": head_sha,
+                "title": "sample",
+            }
+        ),
+        "pr.diff": "diff --git a/sample.txt b/sample.txt\n+ok\n",
+        "changed_files.txt": "M\tsample.txt\n",
+    }
+    if files:
+        payload.update(files)
+    lines = []
+    for rel, content in payload.items():
+        path = input_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        lines.append("%s  %s" % (sha256_text(content), rel))
+    manifest = "\n".join(lines) + "\n"
+    (input_dir / "MANIFEST.sha256").write_text(manifest, encoding="utf-8")
+    if mutate == "change-diff":
+        (input_dir / "pr.diff").write_text("diff --git a/sample.txt b/sample.txt\n+changed\n", encoding="utf-8")
+    if mutate == "extra-file":
+        (input_dir / "secret.diff").write_text("not listed\n", encoding="utf-8")
+    digest = sha256_text(manifest)
+    return str(input_dir), digest
+
+
+def write_manifest(path, items, reason="batch"):
+    body = {"schema_version": 1, "reason": reason, "items": items}
+    Path(path).write_text(json.dumps(body), encoding="utf-8")
+    return str(path)
+
+
+def item_row(repo, pr, base_sha, head_sha, input_dir, digest, why="needs high-tier review"):
+    return {
+        "repo": repo,
+        "pr": pr,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "input_dir": input_dir,
+        "input_digest": digest,
+        "why_opus": why,
+    }
+
+
+def ledger_counts():
+    path = Path(os.path.expanduser("~")) / ".claude" / "logs" / "opus-arbitration" / "ledger.db"
+    if not path.exists():
+        return {"batches": 0, "items": 0, "requests": 0, "events": 0}
+    with arb._db() as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        batches = 0
+        items = 0
+        events = 0
+        if "review_batches" in names:
+            batches = conn.execute("SELECT COUNT(*) FROM review_batches").fetchone()[0]
+        if "review_items" in names:
+            items = conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0]
+        requests = conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0]
+        if "events" in names:
+            events = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event='review_batch_requested'"
+            ).fetchone()[0]
+        return {
+            "batches": int(batches),
+            "items": int(items),
+            "requests": int(requests),
+            "events": int(events),
+        }
+
+
+def global_judgment_n(session_id):
+    with arb._db() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS n FROM requests WHERE session_id=? AND IFNULL(state,'')!='CANCELLED' "
+            + arb._NOT_UNJUDGED_REPLAN + " " + arb._NOT_REVIEW_BATCH,
+            (session_id,),
+        ).fetchone()["n"]
+
+
+def test_cli_manifest_and_quota(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        base = "a" * 40
+        head = "b" * 40
+        bundles = []
+        for pr in (1, 2, 3, 4, 5):
+            input_dir, digest = write_bundle(world.root, "owner/name", pr, base, head)
+            bundles.append((input_dir, digest, pr))
+        five = [
+            item_row("owner/name", pr, base, head, path, digest)
+            for path, digest, pr in bundles
+        ]
+        five_path = write_manifest(world.root / "five.json", five)
+        before = ledger_counts()
+        code, out = run_cli(["request", "--manifest", five_path], session="sess-cli")
+        body = last_json(out)
+        after = ledger_counts()
+        suite.check(
+            "R13",
+            "5 items are refused as REVIEW_MANIFEST_INVALID",
+            code == 2
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_MANIFEST_INVALID"
+            and after == before,
+            "code=%s body=%s before=%s after=%s" % (code, body, before, after),
+        )
+
+        first = write_manifest(
+            world.root / "one.json",
+            [item_row("owner/name", 1, base, head, bundles[0][0], bundles[0][1])],
+        )
+        second = write_manifest(
+            world.root / "two.json",
+            [item_row("owner/name", 2, base, head, bundles[1][0], bundles[1][1])],
+        )
+        third = write_manifest(
+            world.root / "three.json",
+            [item_row("owner/name", 3, base, head, bundles[2][0], bundles[2][1])],
+        )
+        code1, _out1 = run_cli(["request", "--manifest", first], session="sess-quota")
+        code2, _out2 = run_cli(["request", "--manifest", second], session="sess-quota")
+        before_third = ledger_counts()
+        code3, out3 = run_cli(["request", "--manifest", third], session="sess-quota")
+        after_third = ledger_counts()
+        body3 = last_json(out3)
+        suite.check(
+            "R13",
+            "a third batch in the session is REVIEW_BATCH_QUOTA",
+            code1 == 0
+            and code2 == 0
+            and code3 == 3
+            and isinstance(body3, dict)
+            and body3.get("ok") is False
+            and body3.get("code") == "REVIEW_BATCH_QUOTA"
+            and after_third == before_third,
+            "codes=%s/%s/%s body=%s before=%s after=%s"
+            % (code1, code2, code3, body3, before_third, after_third),
+        )
+    finally:
+        world.close()
+
+
+def test_cli_invalid_manifests(suite):
+    cases = []
+    world = World()
+    try:
+        enable_lane(world)
+        base = "a" * 40
+        head = "b" * 40
+        good_dir, good_digest = write_bundle(world.root, "owner/name", 10, base, head)
+        good = item_row("owner/name", 10, base, head, good_dir, good_digest)
+
+        missing_base = dict(good)
+        missing_base.pop("base_sha")
+        cases.append(("missing base_sha", [missing_base]))
+
+        bad_sha = dict(good)
+        bad_sha["base_sha"] = "z" * 40
+        cases.append(("a bad sha", [bad_sha]))
+
+        mismatch = dict(good)
+        mismatch["input_digest"] = "c" * 64
+        cases.append(("a digest mismatch", [mismatch]))
+
+        changed_dir, changed_digest = write_bundle(
+            world.root, "owner/name", 11, base, head, mutate="change-diff",
+        )
+        cases.append((
+            "a bundle file changed after MANIFEST.sha256",
+            [item_row("owner/name", 11, base, head, changed_dir, changed_digest)],
+        ))
+
+        real_dir, real_digest = write_bundle(world.root, "owner/name", 12, base, head)
+        link = Path(world.root) / "input-link"
+        os.symlink(real_dir, str(link))
+        cases.append((
+            "input_dir is a symlink",
+            [item_row("owner/name", 12, base, head, str(link), real_digest)],
+        ))
+
+        extra_dir, extra_digest = write_bundle(
+            world.root, "owner/name", 13, base, head, mutate="extra-file",
+        )
+        cases.append((
+            "an extra file not in the manifest",
+            [item_row("owner/name", 13, base, head, extra_dir, extra_digest)],
+        ))
+
+        meta_dir, meta_digest = write_bundle(world.root, "owner/name", 14, base, head)
+        meta_path = Path(meta_dir) / "meta.json"
+        meta_path.write_text(
+            json.dumps({"repo": "owner/name", "pr": 99, "base_sha": base, "head_sha": head}),
+            encoding="utf-8",
+        )
+        listed = (Path(meta_dir) / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines()
+        rebuilt = []
+        for line in listed:
+            name = line.split("  ", 1)[1]
+            if name == "meta.json":
+                rebuilt.append("%s  %s" % (sha256_text(meta_path.read_text(encoding="utf-8")), name))
+            else:
+                rebuilt.append(line)
+        manifest_text = "\n".join(rebuilt) + "\n"
+        (Path(meta_dir) / "MANIFEST.sha256").write_text(manifest_text, encoding="utf-8")
+        cases.append((
+            "meta.json mismatch",
+            [item_row("owner/name", 14, base, head, meta_dir, sha256_text(manifest_text))],
+        ))
+
+        dup_dir, dup_digest = write_bundle(world.root, "owner/name", 15, base, head)
+        dup = item_row("owner/name", 15, base, head, dup_dir, dup_digest)
+        cases.append(("a duplicate item", [dup, dict(dup)]))
+
+        before = ledger_counts()
+        for label, items in cases:
+            path = write_manifest(world.root / (label.replace(" ", "-") + ".json"), items)
+            code, out = run_cli(["request", "--manifest", path], session="sess-r18")
+            body = last_json(out)
+            after = ledger_counts()
+            suite.check(
+                "R18",
+                "%s is refused with no rows written" % label,
+                code == 2
+                and isinstance(body, dict)
+                and body.get("ok") is False
+                and body.get("code") == "REVIEW_MANIFEST_INVALID"
+                and after == before,
+                "code=%s body=%s after=%s" % (code, body, after),
+            )
+            before = after
+    finally:
+        world.close()
+
+
+def test_cli_happy_path(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        base = "a" * 40
+        head = "b" * 40
+        sonnet = world.root / "sonnet.txt"
+        sonnet.write_text("Sonnet: concurrency looks risky\n", encoding="utf-8")
+        input_dir, digest = write_bundle(world.root, "owner/name", 20, base, head)
+        item = item_row("owner/name", 20, base, head, input_dir, digest, why="ledger writer race")
+        item["sonnet_review"] = str(sonnet)
+        path = write_manifest(world.root / "happy.json", [item], reason="high-risk PR")
+        session = "sess-happy"
+        before = global_judgment_n(session)
+        code, out = run_cli(["request", "--manifest", path], session=session)
+        body = last_json(out)
+        suite.check(
+            "HP",
+            "request prints ARBITRATION_REQUIRED and JSON ok",
+            code == 0
+            and isinstance(body, dict)
+            and body.get("ok") is True
+            and "ARBITRATION_REQUIRED request_id=%s batch=%s" % (body.get("request_id"), body.get("batch_id")) in out
+            and "diff --git" not in out,
+            "code=%s out=%s" % (code, out[:300]),
+        )
+        if not isinstance(body, dict):
+            return
+        request_id = body.get("request_id")
+        batch_id = body.get("batch_id")
+        with arb._db() as conn:
+            lane.ensure_lane_schema(conn)
+            batch = conn.execute(
+                "SELECT * FROM review_batches WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            items = list(conn.execute(
+                "SELECT * FROM review_items WHERE batch_id=? ORDER BY item_no",
+                (batch_id,),
+            ))
+            request = conn.execute(
+                "SELECT * FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()
+            event_n = conn.execute(
+                "SELECT COUNT(*) FROM events WHERE event='review_batch_requested' AND request_id=?",
+                (request_id,),
+            ).fetchone()[0]
+        suite.check(
+            "HP",
+            "batch is JUDGE_PENDING and items are PROPOSED",
+            batch is not None
+            and batch["state"] == "JUDGE_PENDING"
+            and batch["request_id"] == request_id
+            and batch["session_id"] == session
+            and len(items) == 1
+            and items[0]["state"] == "PROPOSED"
+            and items[0]["repo"] == "owner/name"
+            and int(items[0]["pr"]) == 20
+            and event_n == 1,
+            "batch=%s items=%s" % (None if batch is None else dict(batch), [dict(row) for row in items]),
+        )
+        suite.check(
+            "HP",
+            "requests row is JUDGE_PENDING REVIEW_BATCH with packet_text and packet_digest",
+            request is not None
+            and request["state"] == "JUDGE_PENDING"
+            and request["candidate_type"] == "REVIEW_BATCH"
+            and isinstance(request["packet_text"], str)
+            and request["packet_text"]
+            and isinstance(request["packet_digest"], str)
+            and len(request["packet_digest"]) == 64
+            and "candidate_type: REVIEW_BATCH" in request["packet_text"]
+            and "requested_capability: EXECUTOR" in request["packet_text"]
+            and "why_high_tier" in request["packet_text"]
+            and "why_opus" not in request["packet_text"]
+            and "ledger writer race" in request["packet_text"]
+            and "Sonnet: concurrency looks risky" in request["packet_text"]
+            and "diff --git" not in request["packet_text"],
+            "state=%s type=%s packet=%s"
+            % (
+                None if request is None else request["state"],
+                None if request is None else request["candidate_type"],
+                None if request is None else (request["packet_text"] or "")[:240],
+            ),
+        )
+        begun = arb.begin_judge_reference(session, request_id, "tu-happy-judge")
+        suite.check(
+            "HP",
+            "begin_judge_reference accepts the lane request (gate call path)",
+            isinstance(begun, dict)
+            and begun.get("state") == "JUDGE_RUNNING"
+            and begun.get("packet_text") == request["packet_text"],
+            "begun=%s" % (None if begun is None else begun.get("state")),
+        )
+        after = global_judgment_n(session)
+        suite.check(
+            "HP",
+            "global judgment count is unchanged after a lane request",
+            before == 0 and after == 0,
+            "before=%s after=%s" % (before, after),
+        )
+    finally:
+        world.close()
+
+
+def test_cli_lane_off(suite):
+    world = World()
+    try:
+        base = "a" * 40
+        head = "b" * 40
+        input_dir, digest = write_bundle(world.root, "owner/name", 30, base, head)
+        path = write_manifest(
+            world.root / "off.json",
+            [item_row("owner/name", 30, base, head, input_dir, digest)],
+        )
+        before = ledger_counts()
+        code, out = run_cli(["request", "--manifest", path], session="sess-off")
+        body = last_json(out)
+        after = ledger_counts()
+        suite.check(
+            "OFF",
+            "lane enabled:false is REVIEW_LANE_OFF and writes nothing",
+            code == 3
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_LANE_OFF"
+            and after["batches"] == before["batches"]
+            and after["items"] == before["items"]
+            and after["requests"] == before["requests"]
+            and after["events"] == before["events"],
+            "code=%s body=%s before=%s after=%s" % (code, body, before, after),
+        )
+    finally:
+        world.close()
+
+
+def test_cli_status_list(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        base = "a" * 40
+        head = "b" * 40
+        input_dir, digest = write_bundle(world.root, "owner/name", 40, base, head)
+        path = write_manifest(
+            world.root / "stat.json",
+            [item_row("owner/name", 40, base, head, input_dir, digest)],
+        )
+        session = "sess-status"
+        req_code, req_out = run_cli(["request", "--manifest", path], session=session)
+        req = last_json(req_out)
+        code, out = run_cli(["status", "--session", session])
+        body = last_json(out)
+        leaked = "diff --git" in out or "ARBITRATION-PACKET" in out or "ledger writer" in out
+        suite.check(
+            "ST",
+            "status reports lane, limits, budget, leases and batch item states",
+            req_code == 0
+            and code == 0
+            and isinstance(body, dict)
+            and body.get("ok") is True
+            and isinstance(body.get("lane"), dict)
+            and body["lane"].get("active") is True
+            and isinstance(body.get("limits"), dict)
+            and body["limits"].get("max_items_per_batch") == 4
+            and isinstance(body.get("budget"), dict)
+            and "session" in body["budget"]
+            and "day" in body["budget"]
+            and body.get("active_leases") == 0
+            and isinstance(body.get("batches"), list)
+            and len(body["batches"]) == 1
+            and body["batches"][0].get("batch_id") == (None if req is None else req.get("batch_id"))
+            and body["batches"][0].get("state") == "JUDGE_PENDING"
+            and body["batches"][0]["items"][0].get("state") == "PROPOSED"
+            and not leaked,
+            "code=%s body=%s leaked=%s" % (code, body, leaked),
+        )
+        today = lane.utc_day(datetime.datetime.now(datetime.timezone.utc).timestamp())
+        list_code, list_out = run_cli(["list", "--day", today])
+        listed = last_json(list_out)
+        list_leaked = "diff --git" in list_out or "ARBITRATION-PACKET" in list_out
+        suite.check(
+            "ST",
+            "list summarizes batches on a UTC day without prompt or diff text",
+            list_code == 0
+            and isinstance(listed, dict)
+            and listed.get("ok") is True
+            and listed.get("day") == today
+            and isinstance(listed.get("batches"), list)
+            and any(row.get("batch_id") == (None if req is None else req.get("batch_id")) for row in listed["batches"])
+            and not list_leaked,
+            "code=%s body=%s leaked=%s" % (list_code, listed, list_leaked),
+        )
+    finally:
+        world.close()
+
+
 def main():
     suite = Suite()
     test_policy(suite)
@@ -1460,6 +1948,11 @@ def main():
     test_tx_guard(suite)
     test_reviewer_identity(suite)
     test_sweep(suite)
+    test_cli_manifest_and_quota(suite)
+    test_cli_invalid_manifests(suite)
+    test_cli_happy_path(suite)
+    test_cli_lane_off(suite)
+    test_cli_status_list(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:
         print("Failures:")
