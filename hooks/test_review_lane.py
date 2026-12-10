@@ -11,7 +11,6 @@ import os
 import shutil
 import sys
 import tempfile
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -251,14 +250,54 @@ def test_policy(suite):
         path.write_text(json.dumps(data), encoding="utf-8")
         suite.check("P9", "schema_version != 1 returns None", lane.load_lane_policy(str(path)) is None, "")
 
+        for label, value in (("zero", 0), ("negative", -1), ("bool", True), ("string", "4")):
+            data = shipped_dict()
+            data["limits"]["max_reviews_per_session"] = value
+            path.write_text(json.dumps(data), encoding="utf-8")
+            suite.check(
+                "P11",
+                "limits %s returns None" % label,
+                lane.load_lane_policy(str(path)) is None,
+                "value=%r" % (value,),
+            )
+
+        data = shipped_dict()
+        data["reviewer_tools"] = ["Read", "Read", "Grep"]
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "P12",
+            "duplicate reviewer_tools missing Glob returns None",
+            lane.load_lane_policy(str(path)) is None,
+            "",
+        )
+
         path.write_text("{", encoding="utf-8")
         suite.check("P9", "invalid JSON returns None", lane.load_lane_policy(str(path)) is None, "")
 
+        p10_missing = world.root / "p10-missing.json"
         suite.check(
             "P10",
-            "load_lane_policy never raises",
-            lane.load_lane_policy(None) is not None or lane.load_lane_policy(None) is None,
+            "load_lane_policy missing path is None",
+            lane.load_lane_policy(str(p10_missing)) is None,
             "",
+        )
+        garbage = world.root / "p10-garbage.bin"
+        garbage.write_bytes(b"\xff\xfe\x00\x01 not json")
+        suite.check(
+            "P10",
+            "load_lane_policy garbage bytes file is None",
+            lane.load_lane_policy(str(garbage)) is None,
+            "",
+        )
+        shipped = lane.load_lane_policy(str(LANE_POLICY))
+        suite.check(
+            "P10",
+            "shipped policy loads to a dict with enabled false",
+            isinstance(shipped, dict) and shipped.get("enabled") is False,
+            "type=%s enabled=%s" % (
+                type(shipped).__name__,
+                None if not isinstance(shipped, dict) else shipped.get("enabled"),
+            ),
         )
         defaulted = lane.load_lane_policy()
         suite.check(
@@ -328,7 +367,12 @@ def test_lane_active(suite):
             "ok=%s reason=%s" % (ok, reason),
         )
 
-        ok, reason = lane.lane_active(enabled_policy(), None)
+        old_load = arb.load_policy
+        arb.load_policy = lambda: None
+        try:
+            ok, reason = lane.lane_active(enabled_policy(), None)
+        finally:
+            arb.load_policy = old_load
         suite.check(
             "A1",
             "lane_active false when global policy missing",
@@ -377,6 +421,44 @@ def test_lane_active(suite):
                 ok, reason, global_policy.get("enabled") if global_policy else None, arb.read_switch(),
             ),
         )
+
+        ok, reason = lane.lane_active(enabled_policy(), None)
+        suite.check(
+            "A1",
+            "lane_active loads global policy when global_policy is None",
+            ok is True and reason == "active",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        old_switch = arb.read_switch
+        def boom_switch():
+            raise RuntimeError("switch exploded")
+        arb.read_switch = boom_switch
+        try:
+            ok, reason = lane.lane_active(enabled_policy(), global_policy)
+        finally:
+            arb.read_switch = old_switch
+        suite.check(
+            "A2",
+            "lane_active fail-closed when switch reader raises",
+            ok is False and reason == "lane_check_error",
+            "ok=%s reason=%s" % (ok, reason),
+        )
+
+        old_mode = lane.resolve_routing_mode
+        def boom_mode(*_a, **_k):
+            raise RuntimeError("mode exploded")
+        lane.resolve_routing_mode = boom_mode
+        try:
+            ok, reason = lane.lane_active(enabled_policy(), global_policy)
+        finally:
+            lane.resolve_routing_mode = old_mode
+        suite.check(
+            "A2",
+            "lane_active fail-closed when mode resolver raises",
+            ok is False and reason == "lane_check_error",
+            "ok=%s reason=%s" % (ok, reason),
+        )
     finally:
         world.close()
 
@@ -399,9 +481,11 @@ def test_schema(suite):
                 lane.ensure_lane_schema(conn)
             after_first = table_names(conn)
             after_info = {name: table_info(conn, name) for name in before_names}
+            first_info = {name: table_info(conn, name) for name in after_first}
             with arb._Tx(conn):
                 lane.ensure_lane_schema(conn)
             after_second = table_names(conn)
+            second_info = {name: table_info(conn, name) for name in after_second}
             indexes = {
                 row[0]
                 for row in conn.execute(
@@ -434,10 +518,11 @@ def test_schema(suite):
         suite.check(
             "S1",
             "ensure_lane_schema is idempotent",
-            after_first == after_second and after_info == {
-                name: table_info_name for name, table_info_name in after_info.items()
-            },
-            "",
+            after_first == after_second
+            and first_info == second_info
+            and lane_tables.issubset(first_info)
+            and v2.issubset(first_info),
+            "first=%s second=%s" % (sorted(first_info), sorted(second_info)),
         )
         suite.check(
             "S1",
@@ -668,6 +753,50 @@ def test_accounting(suite):
     finally:
         world.close()
 
+    world = World()
+    try:
+        release_now = utc_ts(2026, 12, 10, 13, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                reserved_r, _ = lane.reserve(
+                    conn, limits, "sess-rel", "batch-rel", [1], release_now
+                )
+                released_r = lane.release(conn, ("batch-rel", 1), release_now)
+                reserved_state = conn.execute(
+                    "SELECT state FROM review_budget WHERE batch_id=? AND item_no=?",
+                    ("batch-rel", 1),
+                ).fetchone()
+                reserved_c, _ = lane.reserve(
+                    conn, limits, "sess-rel", "batch-rel", [2], release_now
+                )
+                consumed_c = lane.consume(conn, ("batch-rel", 2), release_now)
+                released_c = lane.release(conn, ("batch-rel", 2), release_now)
+                consumed_state = conn.execute(
+                    "SELECT state FROM review_budget WHERE batch_id=? AND item_no=?",
+                    ("batch-rel", 2),
+                ).fetchone()
+        suite.check(
+            "R27",
+            "direct release of a RESERVED row becomes RELEASED",
+            reserved_r == [1] and released_r is True
+            and reserved_state["state"] == "RELEASED",
+            "released=%s state=%s" % (
+                released_r, None if reserved_state is None else reserved_state["state"],
+            ),
+        )
+        suite.check(
+            "R27",
+            "release of a CONSUMED row returns False and leaves state unchanged",
+            reserved_c == [2] and consumed_c is True and released_c is False
+            and consumed_state["state"] == "CONSUMED",
+            "released=%s state=%s" % (
+                released_c, None if consumed_state is None else consumed_state["state"],
+            ),
+        )
+    finally:
+        world.close()
+
 
 def test_concurrency(suite):
     world = World()
@@ -681,37 +810,93 @@ def test_concurrency(suite):
             with arb._Tx(conn):
                 lane.ensure_lane_schema(conn)
 
-        counter = {"n": 0}
-        lock = threading.Lock()
-
-        def one_call(_index):
-            with lock:
-                counter["n"] += 1
-                item_no = counter["n"]
+        def worker(thread_id):
+            reserved_items = []
+            rejected_items = []
             with arb._db() as conn:
-                with arb._Tx(conn):
-                    return lane.reserve(
-                        conn, limits, "sess-conc", "batch-conc", [item_no], now
-                    )
+                for step in range(3):
+                    item_no = thread_id * 10 + step + 1
+                    with arb._Tx(conn):
+                        reserved, rejected = lane.reserve(
+                            conn, limits, "sess-conc", "batch-conc", [item_no], now
+                        )
+                    reserved_items.extend(reserved)
+                    rejected_items.extend(rejected)
+            return reserved_items, rejected_items
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(one_call, range(6)))
-        reserved_total = sum(len(item[0]) for item in results)
-        rejected_total = sum(len(item[1]) for item in results)
+            results = list(pool.map(worker, (0, 1)))
+        reserved_items = results[0][0] + results[1][0]
+        rejected_items = results[0][1] + results[1][1]
+        attempted = {1, 2, 3, 11, 12, 13}
         with arb._db() as conn:
-            reserved_rows = conn.execute(
-                "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-conc' AND state='RESERVED'"
-            ).fetchone()[0]
-            other = conn.execute(
-                "SELECT COUNT(*) FROM review_budget WHERE session_id='sess-conc' AND state!='RESERVED'"
-            ).fetchone()[0]
+            rows = list(conn.execute(
+                "SELECT reservation_id, item_no, state FROM review_budget WHERE session_id='sess-conc'"
+            ))
+            reservation_ids = [row["reservation_id"] for row in rows]
+            item_nos = [row["item_no"] for row in rows]
+            states = [row["state"] for row in rows]
         suite.check(
             "C1",
             "two threads x 3 reserve calls against session limit 4 yield exactly 4 RESERVED",
-            reserved_total == 4 and rejected_total == 2 and reserved_rows == 4 and other == 0,
-            "reserved=%s rejected=%s rows=%s other=%s results=%s" % (
-                reserved_total, rejected_total, reserved_rows, other, results,
+            len(reserved_items) == 4
+            and len(rejected_items) == 2
+            and states.count("RESERVED") == 4
+            and len(rows) == 4
+            and len(set(reservation_ids)) == 4
+            and len(set(item_nos)) == 4
+            and set(reserved_items).isdisjoint(rejected_items)
+            and set(reserved_items) | set(rejected_items) == attempted
+            and set(item_nos) == set(reserved_items),
+            "reserved=%s rejected=%s rows=%s ids=%s items=%s states=%s" % (
+                reserved_items, rejected_items, len(rows), reservation_ids, item_nos, states,
             ),
+        )
+    finally:
+        world.close()
+
+
+def test_tx_guard(suite):
+    world = World()
+    try:
+        policy = shipped_dict()
+        limits = lane.effective_lane_limits(policy)
+        now = utc_ts(2026, 12, 10, 9, 0, 0)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+            before_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            before_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            raised = {}
+            calls = (
+                ("reserve", lambda: lane.reserve(conn, limits, "sess-tx", "batch-tx", [1], now)),
+                ("consume", lambda: lane.consume(conn, "rsv-missing", now)),
+                ("release", lambda: lane.release(conn, "rsv-missing", now)),
+                ("budget_remaining", lambda: lane.budget_remaining(conn, limits, "sess-tx", now)),
+                ("sweep_lane", lambda: lane.sweep_lane(conn, policy, now)),
+            )
+            for name, fn in calls:
+                try:
+                    fn()
+                    raised[name] = None
+                except lane.LaneTxRequired:
+                    raised[name] = True
+                except Exception as exc:
+                    raised[name] = type(exc).__name__
+            after_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            after_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        suite.check(
+            "T1",
+            "reserve/consume/release/budget_remaining/sweep_lane raise LaneTxRequired outside _Tx",
+            all(value is True for value in raised.values()),
+            str(raised),
+        )
+        suite.check(
+            "T1",
+            "outside-tx accounting calls write nothing",
+            before_budget == 0 and after_budget == 0
+            and before_events == 0 and after_events == 0,
+            "budget=%s/%s events=%s/%s" % (before_budget, after_budget, before_events, after_events),
         )
     finally:
         world.close()
@@ -841,6 +1026,7 @@ def main():
     test_schema(suite)
     test_accounting(suite)
     test_concurrency(suite)
+    test_tx_guard(suite)
     test_sweep(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:

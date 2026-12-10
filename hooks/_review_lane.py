@@ -57,6 +57,20 @@ _STR_KEYS = ("reviewer_agent_type", "sonnet_reviewer_agent_type")
 _BATCH_EXPIRE_STATES = ("REQUESTED", "JUDGE_PENDING")
 _BUDGET_COUNTED = ("RESERVED", "CONSUMED")
 
+
+class LaneTxRequired(Exception):
+    """Accounting functions must run inside the caller's _Tx."""
+
+
+def _sql_in(values):
+    return ",".join("?" * len(values))
+
+
+def _require_tx(conn):
+    if not conn.in_transaction:
+        raise LaneTxRequired("review-lane accounting requires an open transaction")
+
+
 _LANE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_batches (
     batch_id TEXT PRIMARY KEY,
@@ -217,19 +231,28 @@ def effective_lane_limits(policy):
 
 
 def lane_active(policy, global_policy):
-    """True only when the lane, global policy, switch and routing mode all allow it."""
-    if not isinstance(policy, dict) or policy.get("enabled") is not True:
-        return False, "lane_disabled"
-    if global_policy is None:
-        return False, "global_policy_missing"
-    if not isinstance(global_policy, dict) or global_policy.get("enabled") is not True:
-        return False, "global_disabled"
-    if arb.read_switch() != "active":
-        return False, "switch_disabled"
-    mode, _source = resolve_routing_mode()
-    if mode == "strict":
-        return False, "strict_mode"
-    return True, "active"
+    """True only when the lane, global policy, switch and routing mode all allow it.
+
+    Never raises. Fail-closed with lane_check_error if a lookup explodes.
+    global_policy=None loads the existing global policy via load_policy.
+    """
+    try:
+        if not isinstance(policy, dict) or policy.get("enabled") is not True:
+            return False, "lane_disabled"
+        if global_policy is None:
+            global_policy = arb.load_policy()
+        if global_policy is None:
+            return False, "global_policy_missing"
+        if not isinstance(global_policy, dict) or global_policy.get("enabled") is not True:
+            return False, "global_disabled"
+        if arb.read_switch() != "active":
+            return False, "switch_disabled"
+        mode, _source = resolve_routing_mode()
+        if mode == "strict":
+            return False, "strict_mode"
+        return True, "active"
+    except Exception:
+        return False, "lane_check_error"
 
 
 def ensure_lane_schema(conn):
@@ -258,14 +281,17 @@ def _lane_event(conn, event, session_id=None, extra=None):
 
 def budget_remaining(conn, limits, session_id, now):
     """Units left: session (this session) and day (all sessions, UTC date of now)."""
+    _require_tx(conn)
     day = utc_day(now)
+    counted = _BUDGET_COUNTED
+    in_sql = _sql_in(counted)
     session_used = conn.execute(
-        "SELECT COUNT(*) FROM review_budget WHERE session_id=? AND state IN ('RESERVED','CONSUMED')",
-        (session_id,),
+        "SELECT COUNT(*) FROM review_budget WHERE session_id=? AND state IN (%s)" % in_sql,
+        (session_id,) + counted,
     ).fetchone()[0]
     day_used = conn.execute(
-        "SELECT COUNT(*) FROM review_budget WHERE utc_day=? AND state IN ('RESERVED','CONSUMED')",
-        (day,),
+        "SELECT COUNT(*) FROM review_budget WHERE utc_day=? AND state IN (%s)" % in_sql,
+        (day,) + counted,
     ).fetchone()[0]
     return {
         "session": max(0, int(limits["max_reviews_per_session"]) - int(session_used)),
@@ -275,6 +301,7 @@ def budget_remaining(conn, limits, session_id, now):
 
 def reserve(conn, limits, session_id, batch_id, item_nos, now):
     """Reserve one unit per item while session and day budgets both have room."""
+    _require_tx(conn)
     remaining = budget_remaining(conn, limits, session_id, now)
     reserved = []
     rejected = []
@@ -331,6 +358,7 @@ def _budget_row(conn, key):
 
 def consume(conn, key, now):
     """RESERVED → CONSUMED only. key is reservation_id or (batch_id, item_no)."""
+    _require_tx(conn)
     row = _budget_row(conn, key)
     if row is None or row["state"] != "RESERVED":
         return False
@@ -353,6 +381,7 @@ def consume(conn, key, now):
 
 def release(conn, key, now):
     """RESERVED → RELEASED only. Consumed units are never refunded."""
+    _require_tx(conn)
     row = _budget_row(conn, key)
     if row is None or row["state"] != "RESERVED":
         return False
@@ -390,6 +419,7 @@ def sweep_lane(conn, policy, now):
     GRANTED items store grant expiry in lease_expires; a later launch overwrites
     that column with the run lease.
     """
+    _require_tx(conn)
     limits = effective_lane_limits(policy) if isinstance(policy, dict) else {}
     lease_seconds = limits.get("review_lease_seconds") or 1800
 
@@ -440,11 +470,13 @@ def sweep_lane(conn, policy, now):
             extra={"batch_id": row["batch_id"], "item_no": row["item_no"]},
         )
 
+    expire_states = _BATCH_EXPIRE_STATES
     batches = conn.execute(
         """SELECT batch_id, session_id, state FROM review_batches
-           WHERE state IN ('REQUESTED','JUDGE_PENDING')
-             AND expires IS NOT NULL AND expires < ?""",
-        (now,),
+           WHERE state IN (%s)
+             AND expires IS NOT NULL AND expires < ?"""
+        % _sql_in(expire_states),
+        expire_states + (now,),
     ).fetchall()
     for row in batches:
         conn.execute(
