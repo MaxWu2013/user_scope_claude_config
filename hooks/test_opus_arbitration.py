@@ -2091,6 +2091,49 @@ def test_v2_hardening(suite):
         project_judge.unlink()
         user_judge = world.home / ".claude" / "agents" / "opus-judge.md"
         saved = user_judge.read_text(encoding="utf-8")
+        home_payload = agent_payload(
+            world, subagent_type="opus-judge", model="opus", transcript=world.opus_transcript,
+            session_id="sess-home-judge", tool_use_id="judge-home", description="Judge",
+        )
+        home_payload["cwd"] = str(world.home)
+        home_status = _agent_model.judge_definition_status(home_payload, "opus-judge")
+        kind, reason = verdict(run_gate(world, home_payload))
+        suite.check(
+            "H4",
+            "project home is not a shadow of the user judge",
+            home_status == "ok" and kind == "deny" and reason == "JUDGE_NOT_PENDING",
+            "status=%s kind=%s reason=%s" % (home_status, kind, reason),
+        )
+        home_link = world.root / "home-link"
+        home_link.symlink_to(world.home)
+        link_payload = agent_payload(
+            world, subagent_type="opus-judge", model="opus", transcript=world.opus_transcript,
+            session_id="sess-home-link", tool_use_id="judge-home-link", description="Judge",
+        )
+        link_payload["cwd"] = str(home_link)
+        link_status = _agent_model.judge_definition_status(link_payload, "opus-judge")
+        kind, reason = verdict(run_gate(world, link_payload))
+        suite.check(
+            "H4",
+            "symlinked home project is not a shadow of the user judge",
+            link_status == "ok" and kind == "deny" and reason == "JUDGE_NOT_PENDING",
+            "status=%s kind=%s reason=%s" % (link_status, kind, reason),
+        )
+        user_judge.write_text("---\nmodel: haiku\ntools: Read\n---\n", encoding="utf-8")
+        bad_home = agent_payload(
+            world, subagent_type="opus-judge", model="opus", transcript=world.opus_transcript,
+            session_id="sess-home-bad", tool_use_id="judge-home-bad", description="Judge",
+        )
+        bad_home["cwd"] = str(world.home)
+        bad_status = _agent_model.judge_definition_status(bad_home, "opus-judge")
+        kind, reason = verdict(run_gate(world, bad_home))
+        suite.check(
+            "H4",
+            "home project with an invalid user judge is still rejected",
+            bad_status == "invalid" and kind == "deny" and reason == "JUDGE_DEFINITION_INVALID",
+            "status=%s kind=%s reason=%s" % (bad_status, kind, reason),
+        )
+        user_judge.write_text(saved, encoding="utf-8")
         link_target = world.home / ".claude" / "agents" / "judge-real.md"
         link_target.write_text(saved, encoding="utf-8")
         user_judge.unlink()

@@ -10,6 +10,7 @@ import os
 import re
 import stat
 from contextlib import contextmanager
+from pathlib import Path
 
 _AGENT_TYPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 # Frontmatter is at the top. Cap the read so a huge agent file cannot stall the hook.
@@ -1024,18 +1025,46 @@ def _tools_are_exactly_read(fields):
     return _tool_name_set(fields.get("tools")) == {"Read"}
 
 
+def _project_agent_is_user_definition(project, project_file, user_file):
+    """True when the project agent path is the user-level definition.
+
+    The project whose realpath is the user home is not a shadow: its
+    .claude/agents file is the user file. The same is true when the two
+    paths are the same file (samefile or the same realpath), including
+    when ~/.claude is a symlink into Dropbox or similar.
+    """
+    try:
+        if os.path.realpath(project) == os.path.realpath(str(Path.home())):
+            return True
+    except OSError:
+        pass
+    try:
+        if os.path.samefile(project_file, user_file):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(project_file) == os.path.realpath(user_file)
+    except OSError:
+        return False
+
+
 def _strict_opus_tools_status(payload, agent_type):
     """ok, shadowed, or invalid for a pinned opus agent whose only tool is Read.
 
-    A project file at <project>/.claude/agents/<agent_type>.md shadows the
-    user file. The user file must be a regular file whose strict frontmatter
-    has model: opus and tools resolving to exactly {Read}.
+    A distinct project file at <project>/.claude/agents/<agent_type>.md
+    shadows the user file. The project file is not a shadow when the
+    project is the user home, or when the two paths are the same file.
+    The user file must be a regular file whose strict frontmatter has
+    model: opus and tools resolving to exactly {Read}.
     """
     project = _agent_project(payload if isinstance(payload, dict) else {})
     project_file = os.path.join(project, ".claude", "agents", agent_type + ".md")
-    if os.path.lexists(project_file):
-        return "shadowed"
     user_file = os.path.join(os.path.expanduser("~"), ".claude", "agents", agent_type + ".md")
+    if os.path.lexists(project_file) and not _project_agent_is_user_definition(
+        project, project_file, user_file,
+    ):
+        return "shadowed"
     try:
         info = os.lstat(user_file)
     except OSError:
@@ -1053,8 +1082,8 @@ def _strict_opus_tools_status(payload, agent_type):
 def judge_definition_status(payload, judge_type):
     """ok, shadowed, or invalid for the opus-judge exemption.
 
-    The exemption needs subagent type opus-judge, no project file at
-    <project>/.claude/agents/opus-judge.md, and a regular user file whose
+    The exemption needs subagent type opus-judge, no distinct project file
+    at <project>/.claude/agents/opus-judge.md, and a regular user file whose
     strict frontmatter has model: opus and tools resolving to exactly {Read}.
     """
     if judge_type != "opus-judge":
@@ -1102,7 +1131,8 @@ def planner_definition_status(payload, planner_type):
     """ok, PLANNER_SHADOWED, or PLANNER_DEFINITION_INVALID.
 
     The user definition must be model opus with tools resolving to exactly
-    {Read}. A project file or a plugin agent of the same name shadows it.
+    {Read}. A distinct project file or a plugin agent of the same name
+    shadows it. A project that is the user home is not a shadow.
     """
     if not isinstance(planner_type, str) or not _AGENT_TYPE_RE.fullmatch(planner_type):
         return "PLANNER_DEFINITION_INVALID"
