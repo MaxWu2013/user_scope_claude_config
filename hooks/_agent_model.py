@@ -965,13 +965,13 @@ def _unique_name_set(names):
     return found
 
 
-def _flow_tool_names(text):
-    """Set of names in a flow list, or None when the list is not unique names."""
+def _flow_tool_name_list(text):
+    """Names in a flow list, or None when the list is not plain names."""
     if not isinstance(text, str) or not text.startswith("[") or not text.endswith("]"):
         return None
     inner = text[1:-1].strip()
     if inner == "":
-        return set()
+        return []
     names = []
     buf = []
     quote = None
@@ -1001,7 +1001,15 @@ def _flow_tool_names(text):
     if token is None:
         return None
     names.append(token)
-    return _unique_name_set(names)
+    return names
+
+
+def _flow_tool_names(text):
+    """Set of names in a flow list, or None when the list is not plain names."""
+    names = _flow_tool_name_list(text)
+    if names is None:
+        return None
+    return set(names)
 
 
 def _csv_tool_names(text):
@@ -1020,7 +1028,7 @@ def _csv_tool_names(text):
 
 
 def _tool_name_set(value):
-    """Tool names from a scalar, csv, or a flow list. None when not that."""
+    """Tool names from a scalar or a flow list. None when the value is not that."""
     if isinstance(value, list):
         if value == []:
             return set()
@@ -1030,6 +1038,23 @@ def _tool_name_set(value):
     text = value.strip()
     if text.startswith("["):
         return _flow_tool_names(text)
+    token = _bare_tool_token(text)
+    if token is None:
+        return None
+    return {token}
+
+
+def _reviewer_tool_name_set(value):
+    """Tool names for the reviewer check. None when not unique names."""
+    if isinstance(value, list):
+        if value == []:
+            return set()
+        return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if text.startswith("["):
+        return _unique_name_set(_flow_tool_name_list(text))
     if "," in text:
         return _csv_tool_names(text)
     token = _bare_tool_token(text)
@@ -1054,7 +1079,7 @@ def _tools_are_exactly(fields, expected):
         return False
     if "disallowedtools" in fields:
         return False
-    names = _tool_name_set(fields.get("tools"))
+    names = _reviewer_tool_name_set(fields.get("tools"))
     if not names or "*" in names:
         return False
     return names == set(expected)
@@ -1067,7 +1092,11 @@ def _tools_are_exactly_read(fields):
     surrounding space. An empty list, an omitted field, *, extra tools, and
     any disallowedTools key are rejected.
     """
-    return _tools_are_exactly(fields, frozenset({"Read"}))
+    if not isinstance(fields, dict) or "tools" not in fields:
+        return False
+    if "disallowedtools" in fields:
+        return False
+    return _tool_name_set(fields.get("tools")) == {"Read"}
 
 
 def _project_agent_is_user_definition(project, project_file, user_file):
@@ -1081,16 +1110,16 @@ def _project_agent_is_user_definition(project, project_file, user_file):
     try:
         if os.path.realpath(project) == os.path.realpath(str(Path.home())):
             return True
-    except OSError:
+    except (OSError, ValueError):
         pass
     try:
         if os.path.samefile(project_file, user_file):
             return True
-    except OSError:
+    except (OSError, ValueError):
         pass
     try:
         return os.path.realpath(project_file) == os.path.realpath(user_file)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -1191,13 +1220,16 @@ def planner_definition_status(payload, planner_type):
 
 def _resolve_payload_project(payload_or_project):
     """Project path from a payload dict, a project string, or the usual fallbacks."""
-    if isinstance(payload_or_project, str) and payload_or_project.strip():
-        text = os.path.expanduser(payload_or_project.strip().replace("\\", "/"))
-        if not os.path.isabs(text):
-            base = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-            text = os.path.join(base, text)
-        return os.path.realpath(text)
-    return _agent_project(payload_or_project if isinstance(payload_or_project, dict) else {})
+    try:
+        if isinstance(payload_or_project, str) and payload_or_project.strip():
+            text = os.path.expanduser(payload_or_project.strip().replace("\\", "/"))
+            if not os.path.isabs(text):
+                base = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+                text = os.path.join(base, text)
+            return os.path.realpath(text)
+        return _agent_project(payload_or_project if isinstance(payload_or_project, dict) else {})
+    except (OSError, ValueError):
+        return None
 
 
 def reviewer_definition_status(name, expected_tools, payload_or_project=None, model="opus"):
@@ -1207,39 +1239,44 @@ def reviewer_definition_status(name, expected_tools, payload_or_project=None, mo
     strict frontmatter has name equal to <name>, model matching `model`
     (opus by default) and tools resolving to exactly expected_tools. A
     distinct project file or a plugin agent of the same name shadows it.
-    A project that is the user home is not a shadow.
+    A project that is the user home is not a shadow. Unexpected errors
+    fail closed as invalid.
     """
-    if not isinstance(name, str) or not _AGENT_TYPE_RE.fullmatch(name):
-        return "invalid"
-    if isinstance(expected_tools, set):
-        expected_tools = frozenset(expected_tools)
-    if not isinstance(expected_tools, frozenset) or not expected_tools:
-        return "invalid"
-    if model not in ("opus", "sonnet"):
-        return "invalid"
-    project = _resolve_payload_project(payload_or_project)
-    project_file = os.path.join(project, ".claude", "agents", name + ".md")
-    user_file = os.path.join(os.path.expanduser("~"), ".claude", "agents", name + ".md")
-    if os.path.lexists(project_file) and not _project_agent_is_user_definition(
-        project, project_file, user_file,
-    ):
-        return "shadowed"
-    if _plugin_agent_named(name):
-        return "shadowed"
     try:
-        info = os.lstat(user_file)
-    except OSError:
-        return "missing"
-    if not stat.S_ISREG(info.st_mode):
+        if not isinstance(name, str) or not _AGENT_TYPE_RE.fullmatch(name):
+            return "invalid"
+        if isinstance(expected_tools, set):
+            expected_tools = frozenset(expected_tools)
+        if not isinstance(expected_tools, frozenset) or not expected_tools:
+            return "invalid"
+        if model not in ("opus", "sonnet"):
+            return "invalid"
+        project = _resolve_payload_project(payload_or_project)
+        user_file = os.path.join(os.path.expanduser("~"), ".claude", "agents", name + ".md")
+        if project is not None:
+            project_file = os.path.join(project, ".claude", "agents", name + ".md")
+            if os.path.lexists(project_file) and not _project_agent_is_user_definition(
+                project, project_file, user_file,
+            ):
+                return "shadowed"
+        if _plugin_agent_named(name):
+            return "shadowed"
+        try:
+            info = os.lstat(user_file)
+        except OSError:
+            return "missing"
+        if not stat.S_ISREG(info.st_mode):
+            return "invalid"
+        status, fields = _read_strict_frontmatter(user_file)
+        if status != "ok" or not isinstance(fields, dict):
+            return "invalid"
+        if fields.get("name") != name:
+            return "invalid"
+        if fields.get("model") != model or not _tools_are_exactly(fields, expected_tools):
+            return "invalid"
+        return "ok"
+    except Exception:
         return "invalid"
-    status, fields = _read_strict_frontmatter(user_file)
-    if status != "ok" or not isinstance(fields, dict):
-        return "invalid"
-    if fields.get("name") != name:
-        return "invalid"
-    if fields.get("model") != model or not _tools_are_exactly(fields, expected_tools):
-        return "invalid"
-    return "ok"
 
 
 def sonnet_reviewer_definition_status(name, expected_tools, payload_or_project=None):

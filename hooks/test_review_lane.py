@@ -1019,6 +1019,16 @@ def test_reviewer_identity(suite):
                 status == "invalid",
                 "status=%s tools=%s" % (status, tools),
             )
+        _write_reviewer(user_file, tools="[Read, Read]")
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, frozenset({"Read"}), payload,
+        )
+        suite.check(
+            "R05",
+            "reviewer flow duplicates [Read, Read] are invalid",
+            status == "invalid",
+            "status=%s" % status,
+        )
         _write_reviewer(user_file, tools=None)
         status = _agent_model.reviewer_definition_status(
             REVIEWER_NAME, REVIEWER_TOOLS, payload,
@@ -1163,6 +1173,26 @@ def test_reviewer_identity(suite):
             judge_ok == "ok" and planner_ok == "ok",
             "judge=%s planner=%s" % (judge_ok, planner_ok),
         )
+        # Pinned against 1ec2395: flow duplicates collapse; csv "Read, Read" is not {Read}.
+        tool_cases = (
+            ("flow [Read, Read]", "[Read, Read]", "ok", "ok"),
+            ("csv Read, Read", "Read, Read", "invalid", "PLANNER_DEFINITION_INVALID"),
+            ("scalar Read", "Read", "ok", "ok"),
+            ("csv Read, Bash", "Read, Bash", "invalid", "PLANNER_DEFINITION_INVALID"),
+        )
+        for label, tools, expect_judge, expect_planner in tool_cases:
+            _write_agent(judge, "opus-judge", "opus", tools=tools)
+            _write_agent(planner, "opus-planner", "opus", tools=tools)
+            judge_status = _agent_model.judge_definition_status(payload, "opus-judge")
+            planner_status = _agent_model.planner_definition_status(payload, "opus-planner")
+            suite.check(
+                "REG",
+                "judge/planner tools %s stay %s/%s" % (label, expect_judge, expect_planner),
+                judge_status == expect_judge and planner_status == expect_planner,
+                "judge=%s planner=%s tools=%s" % (judge_status, planner_status, tools),
+            )
+        _write_agent(judge, "opus-judge", "opus", tools="Read")
+        _write_agent(planner, "opus-planner", "opus", tools="Read")
         project_judge = project / ".claude" / "agents" / "opus-judge.md"
         project_planner = project / ".claude" / "agents" / "opus-planner.md"
         _write_agent(project_judge, "opus-judge", "opus", tools="Read")
@@ -1204,6 +1234,100 @@ def test_reviewer_identity(suite):
             "plugin planner stays PLANNER_SHADOWED",
             planner_plugin == "PLANNER_SHADOWED",
             "status=%s" % planner_plugin,
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        project = world.root / "project"
+        project.mkdir()
+        payload = {"cwd": str(project)}
+        sonnet_user = world.home / ".claude" / "agents" / ("%s.md" % SONNET_REVIEWER_NAME)
+        _write_reviewer(sonnet_user, name=SONNET_REVIEWER_NAME, model="sonnet")
+        sonnet_project = project / ".claude" / "agents" / ("%s.md" % SONNET_REVIEWER_NAME)
+        _write_reviewer(sonnet_project, name=SONNET_REVIEWER_NAME, model="sonnet", tools="Read")
+        status = _agent_model.sonnet_reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R04",
+            "sonnet reviewer shadowed by a project file is shadowed",
+            status == "shadowed",
+            "status=%s" % status,
+        )
+        sonnet_project.unlink()
+        _install_plugin_agent(world, SONNET_REVIEWER_NAME, model="sonnet")
+        status = _agent_model.sonnet_reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        suite.check(
+            "R04",
+            "sonnet reviewer shadowed by a plugin is shadowed",
+            status == "shadowed",
+            "status=%s" % status,
+        )
+        plugin_agent = world.home / ".claude" / "plugins" / "reviewplug" / "agents" / (
+            "%s.md" % SONNET_REVIEWER_NAME
+        )
+        plugin_agent.unlink()
+        user_file = world.home / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        _write_reviewer(user_file)
+        status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, str(project),
+        )
+        suite.check(
+            "R04",
+            "absolute string-path payload with no project file is ok",
+            status == "ok",
+            "status=%s" % status,
+        )
+        _write_reviewer(project / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME), tools="Read")
+        old_cwd = os.getcwd()
+        saved_project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        try:
+            os.chdir(str(world.root))
+            status = _agent_model.reviewer_definition_status(
+                REVIEWER_NAME, REVIEWER_TOOLS, "project",
+            )
+        finally:
+            os.chdir(old_cwd)
+            if saved_project_dir is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = saved_project_dir
+        suite.check(
+            "R04",
+            "relative string-path payload with a distinct project file is shadowed",
+            status == "shadowed",
+            "status=%s" % status,
+        )
+        gone = Path(os.path.realpath(tempfile.mkdtemp(prefix="gone-cwd-")))
+        saved_project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+        os.environ.pop("CLAUDE_PROJECT_DIR", None)
+        raised = None
+        status = None
+        try:
+            os.chdir(str(gone))
+            os.rmdir(str(gone))
+            status = _agent_model.reviewer_definition_status(
+                REVIEWER_NAME, REVIEWER_TOOLS, "rel-project",
+            )
+        except Exception as exc:
+            raised = type(exc).__name__
+            status = raised
+        finally:
+            os.chdir(old_cwd)
+            if saved_project_dir is None:
+                os.environ.pop("CLAUDE_PROJECT_DIR", None)
+            else:
+                os.environ["CLAUDE_PROJECT_DIR"] = saved_project_dir
+        suite.check(
+            "R04",
+            "deleted cwd with a relative project string does not raise",
+            raised is None and status in ("ok", "invalid"),
+            "raised=%s status=%s" % (raised, status),
         )
     finally:
         world.close()
