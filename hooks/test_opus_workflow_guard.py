@@ -436,7 +436,7 @@ def test_guard(suite):
             guard_pre and guard_pre[0]["hooks"][0]["onFailure"] == "block"
             and guard_pre[0]["hooks"][0]["timeout"] == 5
             and "opus-workflow-guard.py" in guard_pre[0]["hooks"][0]["command"]
-            and fragment["PostToolUse"][0]["matcher"] == "Agent|SendMessage|Bash|Workflow"
+            and fragment["PostToolUse"][0]["matcher"] == "Agent|SendMessage|Bash|Workflow|SubagentHandback"
             and fragment["SubagentStart"][0]["hooks"][0]["onFailure"] == "continue"
             and fragment["SubagentStop"][0]["hooks"][0]["onFailure"] == "continue",
             json.dumps(fragment)[:300],
@@ -487,6 +487,15 @@ def test_role_tools(suite):
                 "%s Read is allowed" % agent_type,
                 allowed.returncode == 0 and allowed.stdout == "",
                 "code=%s stdout=%r" % (allowed.returncode, allowed.stdout[:120]),
+            )
+            handback = run_guard(
+                world, _role_payload(world, agent_type, "SubagentHandback", agent_type + "-handback"),
+            )
+            suite.check(
+                "RT",
+                "%s SubagentHandback is allowed" % agent_type,
+                handback.returncode == 0 and handback.stdout == "",
+                "code=%s stdout=%r" % (handback.returncode, handback.stdout[:120]),
             )
         inside = _role_payload(
             world, "opus-judge", "Bash", "judge-inside", agent_id="a" + "1" * 16,

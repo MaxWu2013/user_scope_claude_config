@@ -29,7 +29,7 @@
   ],
   "PostToolUse": [
     {
-      "matcher": "Agent|SendMessage|Bash|Workflow",
+      "matcher": "Agent|SendMessage|Bash|Workflow|SubagentHandback",
       "hooks": [
         {
           "type": "command",

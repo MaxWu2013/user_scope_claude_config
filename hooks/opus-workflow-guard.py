@@ -6,8 +6,9 @@ payload is a workflow worker event, a pinned Opus role PreToolUse, or a
 main-thread PreToolUse whose session has a surface flag. A worker is a
 workflow-subagent, or any other agent type whose transcript or spawn log shows
 a workflow run. Worker PreToolUse failures deny. Start and Stop never block.
-The opus-judge and opus-planner roles may use Read and no other tool, and that
-deny still applies when one of those roles is also a workflow worker.
+The opus-judge and opus-planner roles may use Read and SubagentHandback and
+no other tool, and that deny still applies when one of those roles is also a
+workflow worker.
 """
 
 import json
@@ -140,7 +141,7 @@ def _policy_role_names():
 
 
 def _role_tool_result(data):
-    """'allow' for role Read, 'deny' when the role may not use the tool.
+    """'allow' for role Read and SubagentHandback, 'deny' otherwise.
 
     None means the payload is not a PreToolUse from the judge or planner.
     Policy is read only on this branch. A missing or malformed policy uses
@@ -155,7 +156,7 @@ def _role_tool_result(data):
     if agent_type != judge and agent_type != planner:
         return None
     tool = data.get("tool_name")
-    if tool == "Read":
+    if tool in ("Read", "SubagentHandback"):
         return "allow"
     shown = tool if isinstance(tool, str) else ""
     _deny("OPUS_ROLE_TOOL_DENIED %s" % shown)
