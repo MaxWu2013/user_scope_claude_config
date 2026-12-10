@@ -1721,12 +1721,62 @@ def test_cli_invalid_manifests(suite):
         dup = item_row("owner/name", 15, base, head, dup_dir, dup_digest)
         cases.append(("a duplicate item", [dup, dict(dup)]))
 
+        nested_dir, nested_digest = write_bundle(
+            world.root, "owner/name", 16, base, head,
+            files={"nested/file.txt": "inside nested\n"},
+        )
+        nested_path = Path(nested_dir) / "nested"
+        outside_nested = Path(world.root) / "outside-nested"
+        shutil.move(str(nested_path), str(outside_nested))
+        os.symlink(str(outside_nested), str(nested_path))
+        cases.append((
+            "a symlinked subdirectory that holds a manifest-listed file",
+            [item_row("owner/name", 16, base, head, nested_dir, nested_digest)],
+            "bundle_symlink",
+        ))
+
+        file_dir, file_digest = write_bundle(world.root, "owner/name", 17, base, head)
+        real_diff = Path(file_dir) / "pr.diff"
+        outside_diff = Path(world.root) / "pr.diff.real"
+        shutil.move(str(real_diff), str(outside_diff))
+        os.symlink(str(outside_diff), str(real_diff))
+        cases.append((
+            "a symlinked file",
+            [item_row("owner/name", 17, base, head, file_dir, file_digest)],
+            "bundle_symlink",
+        ))
+
+        dot_dir, _dot_digest = write_bundle(world.root, "owner/name", 18, base, head)
+        original = (Path(dot_dir) / "MANIFEST.sha256").read_text(encoding="utf-8")
+        bad_dot = original + ("%s  ../outside.txt\n" % ("d" * 64))
+        (Path(dot_dir) / "MANIFEST.sha256").write_text(bad_dot, encoding="utf-8")
+        cases.append((
+            "a .. entry",
+            [item_row("owner/name", 18, base, head, dot_dir, sha256_text(bad_dot))],
+            "manifest path is not a relative file",
+        ))
+
+        abs_dir, _abs_digest = write_bundle(world.root, "owner/name", 19, base, head)
+        original = (Path(abs_dir) / "MANIFEST.sha256").read_text(encoding="utf-8")
+        bad_abs = original + ("%s  /tmp/abs.txt\n" % ("e" * 64))
+        (Path(abs_dir) / "MANIFEST.sha256").write_text(bad_abs, encoding="utf-8")
+        cases.append((
+            "an absolute entry",
+            [item_row("owner/name", 19, base, head, abs_dir, sha256_text(bad_abs))],
+            "manifest path is not a relative file",
+        ))
+
         before = ledger_counts()
-        for label, items in cases:
+        for entry in cases:
+            label, items = entry[0], entry[1]
+            expect_reason = entry[2] if len(entry) > 2 else None
             path = write_manifest(world.root / (label.replace(" ", "-") + ".json"), items)
             code, out = run_cli(["request", "--manifest", path], session="sess-r18")
             body = last_json(out)
             after = ledger_counts()
+            reason_ok = expect_reason is None or (
+                isinstance(body, dict) and body.get("reason") == expect_reason
+            )
             suite.check(
                 "R18",
                 "%s is refused with no rows written" % label,
@@ -1734,6 +1784,7 @@ def test_cli_invalid_manifests(suite):
                 and isinstance(body, dict)
                 and body.get("ok") is False
                 and body.get("code") == "REVIEW_MANIFEST_INVALID"
+                and reason_ok
                 and after == before,
                 "code=%s body=%s after=%s" % (code, body, after),
             )
@@ -1748,13 +1799,21 @@ def test_cli_happy_path(suite):
         enable_lane(world)
         base = "a" * 40
         head = "b" * 40
-        sonnet = world.root / "sonnet.txt"
-        sonnet.write_text("Sonnet: concurrency looks risky\n", encoding="utf-8")
-        input_dir, digest = write_bundle(world.root, "owner/name", 20, base, head)
+        input_dir, digest = write_bundle(
+            world.root, "owner/name", 20, base, head,
+            files={"sonnet.txt": "Sonnet: concurrency looks risky\n"},
+        )
         item = item_row("owner/name", 20, base, head, input_dir, digest, why="ledger writer race")
-        item["sonnet_review"] = str(sonnet)
+        item["sonnet_review"] = os.path.join(input_dir, "sonnet.txt")
         path = write_manifest(world.root / "happy.json", [item], reason="high-risk PR")
         session = "sess-happy"
+        seeded = arb.register_candidate(
+            session_id=session,
+            task_id="prior-global",
+            trigger="T04",
+            reason_code="REPEATED_DISTINCT_FAILURE",
+            summary="prior global judgment",
+        )
         before = global_judgment_n(session)
         code, out = run_cli(["request", "--manifest", path], session=session)
         body = last_json(out)
@@ -1839,8 +1898,15 @@ def test_cli_happy_path(suite):
         suite.check(
             "HP",
             "global judgment count is unchanged after a lane request",
-            before == 0 and after == 0,
-            "before=%s after=%s" % (before, after),
+            isinstance(seeded, dict)
+            and seeded.get("ok") is True
+            and before >= 1
+            and after == before,
+            "seeded=%s before=%s after=%s" % (
+                None if not isinstance(seeded, dict) else seeded.get("ok"),
+                before,
+                after,
+            ),
         )
     finally:
         world.close()
@@ -1930,8 +1996,164 @@ def test_cli_status_list(suite):
             and listed.get("day") == today
             and isinstance(listed.get("batches"), list)
             and any(row.get("batch_id") == (None if req is None else req.get("batch_id")) for row in listed["batches"])
+            and all(len(row.get("session_id") or "") <= 8 for row in listed["batches"])
+            and any(
+                row.get("batch_id") == (None if req is None else req.get("batch_id"))
+                and row.get("session_id") == session[:8]
+                for row in listed["batches"]
+            )
+            and "sweeps (writes)" in (lane.status_payload.__doc__ or "")
+            and "sweeps (writes)" in (lane.list_payload.__doc__ or "")
             and not list_leaked,
             "code=%s body=%s leaked=%s" % (list_code, listed, list_leaked),
+        )
+    finally:
+        world.close()
+
+
+def test_cli_s4_fixes(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        base = "a" * 40
+        head = "b" * 40
+        input_dir, digest = write_bundle(world.root, "owner/name", 50, base, head)
+        path = write_manifest(
+            world.root / "s4.json",
+            [item_row("owner/name", 50, base, head, input_dir, digest)],
+        )
+
+        code, out = run_cli(
+            ["request", "--manifest", path, "--session", "sess-other"],
+            session="sess-env",
+        )
+        body = last_json(out)
+        suite.check(
+            "E2",
+            "CLAUDE_SESSION_ID vs different --session is REVIEW_SESSION_MISMATCH",
+            code == 2
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_SESSION_MISMATCH",
+            "code=%s body=%s" % (code, body),
+        )
+
+        code, out = run_cli(
+            ["request", "--manifest", path, "--session", "sess-only"],
+        )
+        body = last_json(out)
+        stored = None
+        if isinstance(body, dict) and body.get("batch_id"):
+            with arb._db() as conn:
+                stored = conn.execute(
+                    "SELECT session_id FROM review_batches WHERE batch_id=?",
+                    (body.get("batch_id"),),
+                ).fetchone()
+        suite.check(
+            "E2",
+            "without CLAUDE_SESSION_ID, --session is required and used",
+            code == 0
+            and isinstance(body, dict)
+            and body.get("ok") is True
+            and stored is not None
+            and stored["session_id"] == "sess-only",
+            "code=%s body=%s stored=%s" % (
+                code, body, None if stored is None else dict(stored),
+            ),
+        )
+
+        def boom(*_a, **_k):
+            raise arb.TransitionError("forced")
+
+        old_promote = arb.promote_pending_on_conn
+        arb.promote_pending_on_conn = boom
+        try:
+            code, out = run_cli(["request", "--manifest", path], session="sess-e3")
+        finally:
+            arb.promote_pending_on_conn = old_promote
+        body = last_json(out)
+        with arb._db() as conn:
+            lane.ensure_lane_schema(conn)
+            batches_e3 = conn.execute(
+                "SELECT COUNT(*) FROM review_batches WHERE session_id=?",
+                ("sess-e3",),
+            ).fetchone()[0]
+            items_e3 = conn.execute(
+                """SELECT COUNT(*) FROM review_items i
+                   JOIN review_batches b ON b.batch_id = i.batch_id
+                   WHERE b.session_id=?""",
+                ("sess-e3",),
+            ).fetchone()[0]
+            counted = conn.execute(
+                """SELECT COUNT(*) FROM requests
+                   WHERE session_id=? AND IFNULL(candidate_type,'')='REVIEW_BATCH'
+                     AND IFNULL(state,'')!='CANCELLED'""",
+                ("sess-e3",),
+            ).fetchone()[0]
+        suite.check(
+            "E3",
+            "TransitionError after register leaves no REVIEW_BATCH quota row and no lane rows",
+            counted == 0 and batches_e3 == 0 and items_e3 == 0,
+            "code=%s body=%s counted=%s batches=%s items=%s"
+            % (code, body, counted, batches_e3, items_e3),
+        )
+
+        outside = world.root / "outside-sonnet.txt"
+        outside.write_text("outside verdict\n", encoding="utf-8")
+        e4_dir, e4_digest = write_bundle(world.root, "owner/name", 51, base, head)
+        e4_item = item_row("owner/name", 51, base, head, e4_dir, e4_digest)
+        e4_item["sonnet_review"] = str(outside)
+        e4_path = write_manifest(world.root / "e4.json", [e4_item])
+        before_e4 = ledger_counts()
+        code, out = run_cli(["request", "--manifest", e4_path], session="sess-e4")
+        body = last_json(out)
+        after_e4 = ledger_counts()
+        suite.check(
+            "E4",
+            "sonnet_review outside the bundle is REVIEW_MANIFEST_INVALID",
+            code == 2
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_MANIFEST_INVALID"
+            and body.get("reason") == "sonnet_review_outside_bundle"
+            and after_e4 == before_e4,
+            "code=%s body=%s before=%s after=%s" % (code, body, before_e4, after_e4),
+        )
+
+        now = utc_ts(2026, 12, 10, 18, 0, 0)
+        policy = arb.load_policy()
+        limits = arb.effective_limits(policy)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute(
+                    """INSERT INTO requests (
+                           request_id, session_id, task_id, candidate_key, trigger,
+                           reason_code, state, created, updated, candidate_type
+                       ) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        "esc-null-type",
+                        "sess-null",
+                        "task-null",
+                        "key-null",
+                        "T04",
+                        "REPEATED_DISTINCT_FAILURE",
+                        "CANDIDATE",
+                        now,
+                        now,
+                        None,
+                    ),
+                )
+                blocked_same = arb._judgment_blocked(conn, limits, "sess-null", "task-null")
+                counted_null = conn.execute(
+                    "SELECT COUNT(*) AS n FROM requests WHERE session_id=? AND IFNULL(state,'')!='CANCELLED' "
+                    + arb._NOT_UNJUDGED_REPLAN + " " + arb._NOT_REVIEW_BATCH,
+                    ("sess-null",),
+                ).fetchone()["n"]
+        suite.check(
+            "E6",
+            "NULL candidate_type still counts in _judgment_blocked",
+            blocked_same is True and counted_null == 1,
+            "blocked=%s n=%s" % (blocked_same, counted_null),
         )
     finally:
         world.close()
@@ -1953,6 +2175,7 @@ def main():
     test_cli_happy_path(suite)
     test_cli_lane_off(suite)
     test_cli_status_list(suite)
+    test_cli_s4_fixes(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:
         print("Failures:")
