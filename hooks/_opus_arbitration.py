@@ -1915,6 +1915,9 @@ def _decision_fields(decision, request):
 
 def _apply_parsed_decision(conn, request, decision, policy):
     """CONTINUE/RETRY/STOP/ESCALATE after the JSON already parsed and matched."""
+    if (request.get("candidate_type") or "") == "REVIEW_BATCH":
+        import _review_lane as review_lane
+        return review_lane.apply_batch_decision(conn, request, decision, time.time())
     chosen = decision["decision"]
     fields = _decision_fields(decision, request)
     if chosen in ("CONTINUE", "RETRY", "STOP"):

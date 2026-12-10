@@ -106,6 +106,9 @@ CREATE TABLE IF NOT EXISTS review_items (
     lease_expires REAL,
     finished REAL,
     outcome TEXT,
+    grant_expires REAL,
+    grant_uses_left INTEGER,
+    binding_digest TEXT,
     PRIMARY KEY (batch_id, item_no)
 );
 CREATE TABLE IF NOT EXISTS review_budget (
@@ -260,7 +263,7 @@ def lane_active(policy, global_policy):
 
 
 def ensure_lane_schema(conn):
-    """Create lane tables if missing. Additive; never ALTER existing tables.
+    """Create lane tables if missing. Additive ALTER for new item columns.
 
     Statements are executed one by one. sqlite3.executescript() would COMMIT
     the caller's BEGIN IMMEDIATE transaction.
@@ -269,6 +272,13 @@ def ensure_lane_schema(conn):
         sql = statement.strip()
         if sql:
             conn.execute(sql)
+    items = {row[1] for row in conn.execute("PRAGMA table_info(review_items)")}
+    if "grant_expires" not in items:
+        conn.execute("ALTER TABLE review_items ADD COLUMN grant_expires REAL")
+    if "grant_uses_left" not in items:
+        conn.execute("ALTER TABLE review_items ADD COLUMN grant_uses_left INTEGER")
+    if "binding_digest" not in items:
+        conn.execute("ALTER TABLE review_items ADD COLUMN binding_digest TEXT")
 
 
 def utc_day(ts):
@@ -420,8 +430,8 @@ def active_leases(conn, session_id, now):
 def sweep_lane(conn, policy, now):
     """Expire unused grants, leases, pending batches and stale pending_stop rows.
 
-    GRANTED items store grant expiry in lease_expires; a later launch overwrites
-    that column with the run lease.
+    GRANTED items store grant expiry in grant_expires. A later launch stores the
+    run lease in lease_expires.
     """
     _require_tx(conn)
     limits = effective_lane_limits(policy) if isinstance(policy, dict) else {}
@@ -429,7 +439,7 @@ def sweep_lane(conn, policy, now):
 
     granted = conn.execute(
         """SELECT batch_id, item_no FROM review_items
-           WHERE state='GRANTED' AND lease_expires IS NOT NULL AND lease_expires < ?""",
+           WHERE state='GRANTED' AND grant_expires IS NOT NULL AND grant_expires < ?""",
         (now,),
     ).fetchall()
     for row in granted:
@@ -512,6 +522,7 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
+_SCOPE_RE = re.compile(r"^review-items:[0-9]+(?:,[0-9]+)*$")
 _REQUIRED_BUNDLE = ("meta.json", "pr.diff", "changed_files.txt")
 _DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
@@ -603,15 +614,24 @@ def _read_regular_file(path, limit=65536):
     except OSError:
         return None
     try:
-        try:
-            blob = os.read(fd, limit + 1)
-        except OSError:
+        chunks = []
+        total = 0
+        need = limit + 1
+        while total < need:
+            try:
+                chunk = os.read(fd, need - total)
+            except OSError:
+                return None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        blob = b"".join(chunks)
+        if len(blob) > limit:
             return None
+        return blob
     finally:
         os.close(fd)
-    if len(blob) > limit:
-        return None
-    return blob
 
 
 def _sonnet_verdict(path):
@@ -722,18 +742,37 @@ def _sonnet_review_inside(input_dir, path):
 
 def _walk_files(root):
     found = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    errors = []
+
+    def onerror(err):
+        errors.append(err)
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=onerror):
+        if errors:
+            return None, "bundle_unreadable"
         dirnames[:] = sorted(dirnames)
         for dname in dirnames:
             full = os.path.join(dirpath, dname)
-            if _is_symlink(full):
+            try:
+                info = os.lstat(full)
+            except OSError:
+                return None, "bundle_unreadable"
+            if stat.S_ISLNK(info.st_mode):
                 return None, "bundle_symlink"
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
-            if _is_symlink(full):
+            try:
+                info = os.lstat(full)
+            except OSError:
+                return None, "bundle_unreadable"
+            if stat.S_ISLNK(info.st_mode):
                 return None, "bundle_symlink"
+            if info.st_nlink > 1:
+                return None, "bundle_hardlink"
             rel = os.path.relpath(full, root)
             found.append(rel.replace(os.sep, "/"))
+    if errors:
+        return None, "bundle_unreadable"
     return found, None
 
 
@@ -826,6 +865,8 @@ def _validate_item(item, seen, max_items):
             return None, "bundle_symlink"
         if not stat.S_ISREG(info.st_mode):
             return None, "manifest file is missing"
+        if info.st_nlink > 1:
+            return None, "bundle_hardlink"
         hashed = _sha256_file(full)
         if hashed is None or hashed != digest:
             return None, "MANIFEST.sha256 does not match bundle file"
@@ -851,9 +892,12 @@ def _validate_item(item, seen, max_items):
     sonnet = item.get("sonnet_review")
     if sonnet is not None and not isinstance(sonnet, str):
         return None, "sonnet_review is not a string"
+    sonnet_verdict = ""
     if isinstance(sonnet, str) and sonnet != "":
         if not _sonnet_review_inside(input_dir, sonnet):
             return None, "sonnet_review_outside_bundle"
+        resolved = sonnet if os.path.isabs(sonnet) else os.path.join(input_dir, sonnet)
+        sonnet_verdict = _sonnet_verdict(resolved)
     if len(seen) > max_items:
         return None, "too many items"
     return {
@@ -865,7 +909,7 @@ def _validate_item(item, seen, max_items):
         "input_digest": claimed,
         "why_opus": _clip_text(why or "", 200),
         "sonnet_review": sonnet or "",
-        "sonnet_verdict": _sonnet_verdict(sonnet) if isinstance(sonnet, str) else "",
+        "sonnet_verdict": sonnet_verdict,
     }, None
 
 
@@ -1057,6 +1101,7 @@ def request_batch(manifest_path, session_id):
     }
     manifest_json = json.dumps(stored, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     batch_id = "rb-" + secrets.token_hex(8)
+    candidate_key = "review-batch:" + batch_id
     with arb._db() as conn:
         with arb._Tx(conn):
             now = time.time()
@@ -1083,7 +1128,7 @@ def request_batch(manifest_path, session_id):
                     summary=_clip_text(data.get("reason") or "review batch", 200),
                     task_summary=_clip_text(data.get("reason") or "review batch", 200),
                     candidate_type="REVIEW_BATCH",
-                    key_override="review-batch:" + batch_id,
+                    key_override=candidate_key,
                     skip_judgment_quota=True,
                     context_extra={"batch_id": batch_id, "item_count": len(items)},
                     conn=conn,
@@ -1124,14 +1169,256 @@ def request_batch(manifest_path, session_id):
                     "batch_id": batch_id,
                 }
             except Exception:
-                if request_id:
+                rid = request_id
+                if not rid:
+                    row = conn.execute(
+                        """SELECT request_id FROM requests
+                           WHERE candidate_key=? AND IFNULL(candidate_type,'')='REVIEW_BATCH'""",
+                        (candidate_key,),
+                    ).fetchone()
+                    if row is not None:
+                        rid = row["request_id"]
+                if rid:
                     try:
-                        _cancel_review_request(conn, request_id)
+                        _cancel_review_request(conn, rid)
                     except Exception:
                         pass
-                    conn.execute("DELETE FROM review_items WHERE batch_id=?", (batch_id,))
-                    conn.execute("DELETE FROM review_batches WHERE batch_id=?", (batch_id,))
+                conn.execute("DELETE FROM review_items WHERE batch_id=?", (batch_id,))
+                conn.execute("DELETE FROM review_batches WHERE batch_id=?", (batch_id,))
                 raise
+
+
+def _parse_review_items_scope(scope, known_nos):
+    if not isinstance(scope, str) or _SCOPE_RE.fullmatch(scope) is None:
+        return None
+    parts = scope.split(":", 1)[1].split(",")
+    nums = []
+    seen = set()
+    known = {int(n) for n in known_nos}
+    for part in parts:
+        if not part.isdigit() or str(int(part)) != part:
+            return None
+        n = int(part)
+        if n not in known or n in seen:
+            return None
+        seen.add(n)
+        nums.append(n)
+    return nums
+
+
+def _item_binding_digest(
+    session_id, reviewer_agent_type, batch_id, item_no, repo, pr, base_sha, head_sha, input_digest,
+):
+    blob = arb._canonical_json({
+        "base_sha": base_sha or "",
+        "batch_id": batch_id or "",
+        "head_sha": head_sha or "",
+        "input_digest": input_digest or "",
+        "item_no": int(item_no),
+        "pr": int(pr),
+        "repo": repo or "",
+        "reviewer_agent_type": reviewer_agent_type or "",
+        "session_id": session_id or "",
+    })
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _set_batch_state(conn, batch_id, state, now, expires=None):
+    if state in ("DENIED", "FAILED_CLOSED"):
+        conn.execute(
+            "UPDATE review_batches SET state=?, closed=? WHERE batch_id=?",
+            (state, now, batch_id),
+        )
+        return
+    if expires is not None:
+        conn.execute(
+            "UPDATE review_batches SET state=?, expires=? WHERE batch_id=?",
+            (state, expires, batch_id),
+        )
+        return
+    conn.execute(
+        "UPDATE review_batches SET state=? WHERE batch_id=?",
+        (state, batch_id),
+    )
+
+
+def _reject_proposed(conn, batch_id, item_nos, reason):
+    for item_no in item_nos:
+        conn.execute(
+            """UPDATE review_items SET state=?, outcome=?
+               WHERE batch_id=? AND item_no=? AND state='PROPOSED'""",
+            ("REJECTED", reason, batch_id, item_no),
+        )
+
+
+def apply_batch_decision(conn, request, decision, now):
+    """Ingest a REVIEW_BATCH judge decision inside the caller's _Tx.
+
+    Lane grants live only on review_items. The request ends JUDGED_* /
+    FAILED_CLOSED and never GRANT_READY, so global worker counters are unchanged.
+    """
+    _require_tx(conn)
+    ensure_lane_schema(conn)
+    request_id = request["request_id"]
+    session_id = request.get("session_id") or ""
+    chosen = decision["decision"] if isinstance(decision, dict) else ""
+    fields = arb._decision_fields(decision, request)
+    batch = conn.execute(
+        "SELECT * FROM review_batches WHERE request_id=?",
+        (request_id,),
+    ).fetchone()
+    if batch is None:
+        return arb._closed_result(conn, request, "review_batch_missing")
+    batch_id = batch["batch_id"]
+    item_rows = list(conn.execute(
+        "SELECT * FROM review_items WHERE batch_id=? ORDER BY item_no",
+        (batch_id,),
+    ))
+    all_nos = [int(row["item_no"]) for row in item_rows]
+    items_by_no = {int(row["item_no"]): row for row in item_rows}
+    lane_policy = load_lane_policy()
+    global_policy = arb.load_policy()
+    active, _why = lane_active(lane_policy, global_policy)
+
+    def _finish_judged():
+        if chosen in ("CONTINUE", "RETRY", "STOP"):
+            arb._transition(conn, request_id, "JUDGED_" + chosen, decision=chosen)
+            arb._event(
+                conn, "judge_decided", request_id=request_id, extra={"decision": chosen},
+            )
+            return arb._result(chosen, **fields)
+        arb._transition(conn, request_id, "JUDGED_ESCALATE", decision="ESCALATE")
+        arb._event(
+            conn, "judge_decided", request_id=request_id, extra={"decision": "ESCALATE"},
+        )
+        ttl = 0
+        if isinstance(lane_policy, dict):
+            ttl = int(effective_lane_limits(lane_policy)["review_grant_ttl_seconds"])
+        return arb._result("ESCALATE", None, ttl=ttl, pending=False, **fields)
+
+    if not active:
+        _reject_proposed(conn, batch_id, all_nos, "lane_off")
+        _set_batch_state(conn, batch_id, "DENIED", now)
+        _lane_event(
+            conn,
+            "review_batch_judged",
+            session_id=session_id,
+            request_id=request_id,
+            extra={
+                "batch_id": batch_id,
+                "batch_state": "DENIED",
+                "decision": chosen,
+                "granted": 0,
+                "reason": "lane_off",
+                "rejected": len(all_nos),
+            },
+        )
+        return _finish_judged()
+
+    if chosen in ("CONTINUE", "RETRY", "STOP"):
+        _reject_proposed(conn, batch_id, all_nos, "judge_" + chosen)
+        _set_batch_state(conn, batch_id, "DENIED", now)
+        _lane_event(
+            conn,
+            "review_batch_judged",
+            session_id=session_id,
+            request_id=request_id,
+            extra={
+                "batch_id": batch_id,
+                "batch_state": "DENIED",
+                "decision": chosen,
+                "granted": 0,
+                "rejected": len(all_nos),
+            },
+        )
+        return _finish_judged()
+
+    scope = decision.get("execution_scope") if isinstance(decision, dict) else ""
+    approved = _parse_review_items_scope(scope, all_nos)
+    if approved is None:
+        _reject_proposed(conn, batch_id, all_nos, "invalid_execution_scope")
+        _set_batch_state(conn, batch_id, "FAILED_CLOSED", now)
+        _lane_event(
+            conn,
+            "review_batch_judged",
+            session_id=session_id,
+            request_id=request_id,
+            extra={
+                "batch_id": batch_id,
+                "batch_state": "FAILED_CLOSED",
+                "decision": "ESCALATE",
+                "granted": 0,
+                "reason": "invalid_execution_scope",
+                "rejected": len(all_nos),
+            },
+        )
+        return arb._closed_result(conn, request, "invalid_execution_scope")
+
+    limits = effective_lane_limits(lane_policy)
+    ttl = int(limits["review_grant_ttl_seconds"])
+    grant_expires = now + ttl
+    reserved, quota_rejected = reserve(conn, limits, session_id, batch_id, approved, now)
+    reviewer_type = lane_policy.get("reviewer_agent_type") or "opus-pr-reviewer"
+    granted_n = 0
+    for item_no in reserved:
+        row = items_by_no[item_no]
+        grant_id = secrets.token_hex(16)
+        digest = _item_binding_digest(
+            session_id,
+            reviewer_type,
+            batch_id,
+            item_no,
+            row["repo"],
+            row["pr"],
+            row["base_sha"],
+            row["head_sha"],
+            row["input_digest"],
+        )
+        conn.execute(
+            """UPDATE review_items
+               SET state=?, grant_id=?, grant_expires=?, grant_uses_left=?, binding_digest=?
+               WHERE batch_id=? AND item_no=?""",
+            ("GRANTED", grant_id, grant_expires, 1, digest, batch_id, item_no),
+        )
+        _lane_event(
+            conn,
+            "review_grant_issued",
+            session_id=session_id,
+            request_id=request_id,
+            extra={
+                "batch_id": batch_id,
+                "grant_id": grant_id[:8],
+                "item_no": item_no,
+            },
+        )
+        granted_n += 1
+    _reject_proposed(conn, batch_id, quota_rejected, "quota")
+    not_approved = [n for n in all_nos if n not in set(approved)]
+    _reject_proposed(conn, batch_id, not_approved, "not_approved")
+    if granted_n >= 1:
+        batch_state = "APPROVED"
+        _set_batch_state(conn, batch_id, "APPROVED", now, expires=grant_expires)
+    else:
+        batch_state = "DENIED"
+        _set_batch_state(conn, batch_id, "DENIED", now)
+    _lane_event(
+        conn,
+        "review_batch_judged",
+        session_id=session_id,
+        request_id=request_id,
+        extra={
+            "batch_id": batch_id,
+            "batch_state": batch_state,
+            "decision": "ESCALATE",
+            "granted": granted_n,
+            "rejected": len(all_nos) - granted_n,
+        },
+    )
+    arb._transition(conn, request_id, "JUDGED_ESCALATE", decision="ESCALATE")
+    arb._event(
+        conn, "judge_decided", request_id=request_id, extra={"decision": "ESCALATE"},
+    )
+    return arb._result("ESCALATE", None, ttl=ttl, pending=False, **fields)
 
 
 def _item_states(conn, batch_id):

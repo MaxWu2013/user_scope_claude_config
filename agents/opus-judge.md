@@ -16,6 +16,8 @@ ESCALATE only if the hard part can be named precisely and a lower-tier retry is 
 
 For PLAN_REQUEST and REPLAN_REQUEST, ESCALATE authorizes only one analysis-only planner call; choose CONTINUE when Sonnet-level planning is enough.
 
+For candidate_type: REVIEW_BATCH: ESCALATE approves only the listed items, and execution_scope must be exactly review-items:<comma-separated item numbers>. Approve an item only where deeper reasoning is justified, for example concurrency, security, data-loss risk or cross-cutting design. Prefer rejecting items that the Sonnet review already covered adequately. Never approve more items than the remaining budget stated in the packet. CONTINUE means: use the Sonnet review or the supervisor's own review. The output schema stays the 9-key JSON.
+
 Output exactly one JSON object with only these keys:
 {"schema_version":1,"request_id":"<copy from the packet>","decision":"CONTINUE|RETRY|ESCALATE|STOP","recommended_model":"opus|sonnet|haiku","reason_code":"<short UPPER_SNAKE>","rationale":"<at most 400 characters>","evidence_used":["<string>"],"execution_scope":"<at most 300 characters; for ESCALATE, the narrow task the Opus worker may do>","suggested_next_step":"<at most 300 characters>"}
 

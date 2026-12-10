@@ -123,18 +123,20 @@ def insert_batch(conn, batch_id, session_id, state, now, expires):
     )
 
 
-def insert_item(conn, batch_id, item_no, state, now, lease_expires=None):
+def insert_item(conn, batch_id, item_no, state, now, lease_expires=None, grant_expires=None):
     launched = now if state == "LAUNCHED" else None
     conn.execute(
         """INSERT INTO review_items (
                batch_id, item_no, repo, pr, base_sha, head_sha, input_dir,
                input_digest, state, grant_id, tool_use_id, agent_id,
-               resolved_model, launched, lease_expires, finished, outcome
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               resolved_model, launched, lease_expires, finished, outcome,
+               grant_expires, grant_uses_left, binding_digest
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             batch_id, item_no, "owner/name", 1, "a" * 40, "b" * 40, "/tmp/in",
             "c" * 64, state, "grn-" + str(item_no), None, None, None,
-            launched, lease_expires, None, None,
+            launched, lease_expires, None, None, grant_expires,
+            1 if state == "GRANTED" else None, None,
         ),
     )
 
@@ -557,7 +559,8 @@ def test_schema(suite):
                 "batch_id", "item_no", "repo", "pr", "base_sha", "head_sha",
                 "input_dir", "input_digest", "state", "grant_id", "tool_use_id",
                 "agent_id", "resolved_model", "launched", "lease_expires",
-                "finished", "outcome",
+                "finished", "outcome", "grant_expires", "grant_uses_left",
+                "binding_digest",
             ],
             str(item_cols),
         )
@@ -668,7 +671,7 @@ def test_accounting(suite):
             with arb._Tx(conn):
                 lane.ensure_lane_schema(conn)
                 insert_batch(conn, "batch-grant", "sess-grant", "APPROVED", grant_now, grant_now + 600)
-                insert_item(conn, "batch-grant", 1, "GRANTED", grant_now, lease_expires=grant_now + 10)
+                insert_item(conn, "batch-grant", 1, "GRANTED", grant_now, grant_expires=grant_now + 10)
                 reserved_g, _ = lane.reserve(
                     conn, limits, "sess-grant", "batch-grant", [1], grant_now
                 )
@@ -1351,8 +1354,8 @@ def test_sweep(suite):
                 insert_batch(conn, "b-pend", "sess-sw", "JUDGE_PENDING", now - 1000, now - 1)
                 insert_batch(conn, "b-run", "sess-sw", "JUDGE_RUNNING", now - 1000, now - 1)
                 insert_batch(conn, "b-ok", "sess-sw", "APPROVED", now - 100, now + 600)
-                insert_item(conn, "b-ok", 1, "GRANTED", now, lease_expires=now - 1)
-                insert_item(conn, "b-ok", 2, "GRANTED", now, lease_expires=now + 60)
+                insert_item(conn, "b-ok", 1, "GRANTED", now, grant_expires=now - 1)
+                insert_item(conn, "b-ok", 2, "GRANTED", now, grant_expires=now + 60)
                 insert_item(conn, "b-ok", 3, "LAUNCHED", now, lease_expires=now - 1)
                 insert_item(conn, "b-ok", 4, "LAUNCHED", now, lease_expires=now + 60)
                 lane.reserve(conn, limits, "sess-sw", "b-ok", [1, 2, 3, 4], now)
@@ -2038,9 +2041,16 @@ def test_cli_s4_fixes(suite):
             "code=%s body=%s" % (code, body),
         )
 
-        code, out = run_cli(
-            ["request", "--manifest", path, "--session", "sess-only"],
-        )
+        old_sid = os.environ.pop("CLAUDE_SESSION_ID", None)
+        try:
+            code, out = run_cli(
+                ["request", "--manifest", path, "--session", "sess-only"],
+            )
+        finally:
+            if old_sid is None:
+                os.environ.pop("CLAUDE_SESSION_ID", None)
+            else:
+                os.environ["CLAUDE_SESSION_ID"] = old_sid
         body = last_json(out)
         stored = None
         if isinstance(body, dict) and body.get("batch_id"):
@@ -2096,6 +2106,125 @@ def test_cli_s4_fixes(suite):
             counted == 0 and batches_e3 == 0 and items_e3 == 0,
             "code=%s body=%s counted=%s batches=%s items=%s"
             % (code, body, counted, batches_e3, items_e3),
+        )
+
+        real_register = arb.register_candidate
+        def boom_after_insert(*args, **kwargs):
+            real_register(*args, **kwargs)
+            raise arb.TransitionError("forced after insert")
+        arb.register_candidate = boom_after_insert
+        try:
+            code, out = run_cli(["request", "--manifest", path], session="sess-f3")
+        finally:
+            arb.register_candidate = real_register
+        body = last_json(out)
+        with arb._db() as conn:
+            lane.ensure_lane_schema(conn)
+            batches_f3 = conn.execute(
+                "SELECT COUNT(*) FROM review_batches WHERE session_id=?",
+                ("sess-f3",),
+            ).fetchone()[0]
+            items_f3 = conn.execute(
+                """SELECT COUNT(*) FROM review_items i
+                   JOIN review_batches b ON b.batch_id = i.batch_id
+                   WHERE b.session_id=?""",
+                ("sess-f3",),
+            ).fetchone()[0]
+            counted_f3 = conn.execute(
+                """SELECT COUNT(*) FROM requests
+                   WHERE session_id=? AND IFNULL(candidate_type,'')='REVIEW_BATCH'
+                     AND IFNULL(state,'')!='CANCELLED'""",
+                ("sess-f3",),
+            ).fetchone()[0]
+        suite.check(
+            "F3",
+            "TransitionError inside register_candidate after INSERT cancels the row",
+            counted_f3 == 0 and batches_f3 == 0 and items_f3 == 0,
+            "code=%s body=%s counted=%s batches=%s items=%s"
+            % (code, body, counted_f3, batches_f3, items_f3),
+        )
+
+        cwd_dir = world.root / "cwd-sonnet"
+        cwd_dir.mkdir()
+        (cwd_dir / "sonnet.txt").write_text("cwd verdict must not win\n", encoding="utf-8")
+        f1_dir, f1_digest = write_bundle(
+            world.root, "owner/name", 52, base, head,
+            files={"sonnet.txt": "bundle verdict wins\n"},
+        )
+        f1_item = item_row("owner/name", 52, base, head, f1_dir, f1_digest)
+        f1_item["sonnet_review"] = "sonnet.txt"
+        f1_path = write_manifest(world.root / "f1.json", [f1_item])
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(str(cwd_dir))
+            code, out = run_cli(["request", "--manifest", f1_path], session="sess-f1")
+        finally:
+            os.chdir(old_cwd)
+        body = last_json(out)
+        packet = ""
+        if isinstance(body, dict) and body.get("request_id"):
+            with arb._db() as conn:
+                row = conn.execute(
+                    "SELECT packet_text FROM requests WHERE request_id=?",
+                    (body.get("request_id"),),
+                ).fetchone()
+                packet = row["packet_text"] if row is not None else ""
+        suite.check(
+            "F1",
+            "relative sonnet_review is read from the bundle, not cwd",
+            code == 0
+            and "bundle verdict wins" in packet
+            and "cwd verdict must not win" not in packet,
+            "code=%s packet=%s" % (code, packet[:240]),
+        )
+
+        f4_dir, f4_digest = write_bundle(world.root, "owner/name", 53, base, head)
+        locked = Path(f4_dir) / "locked"
+        locked.mkdir()
+        f4_item = item_row("owner/name", 53, base, head, f4_dir, f4_digest)
+        f4_path = write_manifest(world.root / "f4.json", [f4_item])
+        before_f4 = ledger_counts()
+        os.chmod(str(locked), 0)
+        try:
+            code, out = run_cli(["request", "--manifest", f4_path], session="sess-f4")
+        finally:
+            os.chmod(str(locked), 0o700)
+        body = last_json(out)
+        after_f4 = ledger_counts()
+        suite.check(
+            "F4",
+            "unreadable subdirectory is REVIEW_MANIFEST_INVALID bundle_unreadable",
+            code == 2
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_MANIFEST_INVALID"
+            and body.get("reason") == "bundle_unreadable"
+            and after_f4 == before_f4,
+            "code=%s body=%s before=%s after=%s" % (code, body, before_f4, after_f4),
+        )
+
+        f6_dir, f6_digest = write_bundle(world.root, "owner/name", 54, base, head)
+        shared = world.root / "shared.diff"
+        diff_path = Path(f6_dir) / "pr.diff"
+        shared.write_bytes(diff_path.read_bytes())
+        os.remove(str(diff_path))
+        os.link(str(shared), str(diff_path))
+        f6_item = item_row("owner/name", 54, base, head, f6_dir, f6_digest)
+        f6_path = write_manifest(world.root / "f6.json", [f6_item])
+        before_f6 = ledger_counts()
+        code, out = run_cli(["request", "--manifest", f6_path], session="sess-f6")
+        body = last_json(out)
+        after_f6 = ledger_counts()
+        suite.check(
+            "F6",
+            "hardlinked bundle file is REVIEW_MANIFEST_INVALID bundle_hardlink",
+            code == 2
+            and isinstance(body, dict)
+            and body.get("ok") is False
+            and body.get("code") == "REVIEW_MANIFEST_INVALID"
+            and body.get("reason") == "bundle_hardlink"
+            and after_f6 == before_f6,
+            "code=%s body=%s before=%s after=%s" % (code, body, before_f6, after_f6),
         )
 
         outside = world.root / "outside-sonnet.txt"
@@ -2159,6 +2288,566 @@ def test_cli_s4_fixes(suite):
         world.close()
 
 
+def decision_body(request_id, decision, execution_scope="analysis only"):
+    return {
+        "schema_version": 1,
+        "request_id": request_id,
+        "decision": decision,
+        "recommended_model": "opus",
+        "reason_code": "REASONING_COMPLEXITY",
+        "rationale": "needs a closer look",
+        "evidence_used": ["note"],
+        "execution_scope": execution_scope,
+        "suggested_next_step": "follow the decision",
+    }
+
+
+def completed_judge_payload(request_id, tool_use_id, session_id, decision, execution_scope="analysis only"):
+    text = json.dumps(decision_body(request_id, decision, execution_scope), separators=(",", ":"))
+    return {
+        "session_id": session_id,
+        "tool_use_id": tool_use_id,
+        "transcript_path": "/tmp/missing-transcript.jsonl",
+        "tool_response": {
+            "status": "completed",
+            "agentId": "a" + "1" * 16,
+            "resolvedModel": "claude-opus-5-5",
+            "content": [{"type": "text", "text": text}],
+        },
+    }
+
+
+def async_judge_payload(tool_use_id, session_id, agent_id):
+    return {
+        "session_id": session_id,
+        "tool_use_id": tool_use_id,
+        "transcript_path": "/tmp/missing-transcript.jsonl",
+        "tool_response": {
+            "status": "async_launched",
+            "isAsync": True,
+            "agentId": agent_id,
+            "resolvedModel": "claude-opus-5-5",
+        },
+    }
+
+
+def handback_payload(session_id, agent_id, request_id, decision, execution_scope="analysis only"):
+    text = json.dumps(decision_body(request_id, decision, execution_scope), separators=(",", ":"))
+    return {
+        "hook_event_name": "PostToolUse",
+        "tool_name": "SubagentHandback",
+        "session_id": session_id,
+        "cwd": "/tmp",
+        "transcript_path": "/tmp/missing-transcript.jsonl",
+        "agent_id": agent_id,
+        "agent_type": "opus-judge",
+        "tool_use_id": "hb1",
+        "tool_input": {"message": text},
+        "tool_response": {"success": True, "message": "Report delivered to your caller."},
+    }
+
+
+def request_running_batch(world, session, items, reason="batch"):
+    path = write_manifest(world.root / ("%s.json" % session), items, reason=reason)
+    code, out = run_cli(["request", "--manifest", path], session=session)
+    body = last_json(out)
+    if code != 0 or not isinstance(body, dict) or not body.get("request_id"):
+        return None, None, None, code, out
+    request_id = body["request_id"]
+    batch_id = body["batch_id"]
+    tool_use_id = "judge-" + request_id
+    begun = arb.begin_judge_reference(session, request_id, tool_use_id)
+    if not isinstance(begun, dict) or begun.get("state") != "JUDGE_RUNNING":
+        return request_id, batch_id, None, code, "begin_judge failed: %s" % begun
+    return request_id, batch_id, tool_use_id, code, out
+
+
+def three_items(world, pr_start=100):
+    base = "a" * 40
+    head = "b" * 40
+    items = []
+    for offset in range(3):
+        pr = pr_start + offset
+        input_dir, digest = write_bundle(world.root, "owner/name", pr, base, head)
+        items.append(item_row("owner/name", pr, base, head, input_dir, digest))
+    return items
+
+
+def global_session_counters(session_id):
+    with arb._db() as conn:
+        judgments = conn.execute(
+            "SELECT COUNT(*) AS n FROM requests WHERE session_id=? AND IFNULL(state,'')!='CANCELLED' "
+            + arb._NOT_UNJUDGED_REPLAN + " " + arb._NOT_REVIEW_BATCH,
+            (session_id,),
+        ).fetchone()["n"]
+        grants = conn.execute(
+            """SELECT COUNT(*) AS n FROM grants g
+               JOIN requests r ON r.request_id = g.request_id
+               WHERE r.session_id=?""",
+            (session_id,),
+        ).fetchone()["n"]
+        grant_ready = conn.execute(
+            "SELECT COUNT(*) AS n FROM requests WHERE session_id=? AND state='GRANT_READY'",
+            (session_id,),
+        ).fetchone()["n"]
+        running = conn.execute(
+            """SELECT COUNT(*) AS n FROM agent_runs
+               WHERE session_id=? AND kind='escalated' AND status NOT IN ('completed', 'failed')""",
+            (session_id,),
+        ).fetchone()["n"]
+        return {
+            "grant_ready": int(grant_ready),
+            "grants": int(grants),
+            "judgments": int(judgments),
+            "running_workers": int(running),
+        }
+
+
+def batch_snapshot(batch_id):
+    with arb._db() as conn:
+        lane.ensure_lane_schema(conn)
+        batch = conn.execute(
+            "SELECT * FROM review_batches WHERE batch_id=?", (batch_id,)
+        ).fetchone()
+        items = list(conn.execute(
+            "SELECT * FROM review_items WHERE batch_id=? ORDER BY item_no",
+            (batch_id,),
+        ))
+        budget = list(conn.execute(
+            "SELECT * FROM review_budget WHERE batch_id=? ORDER BY item_no",
+            (batch_id,),
+        ))
+        grants = list(conn.execute(
+            """SELECT g.* FROM grants g
+               JOIN review_batches b ON b.request_id = g.request_id
+               WHERE b.batch_id=?""",
+            (batch_id,),
+        ))
+        events = list(conn.execute(
+            "SELECT event, detail_json FROM events WHERE event IN ('review_batch_judged','review_grant_issued')"
+        ))
+        return batch, items, budget, grants, events
+
+
+def disable_lane(world):
+    path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["enabled"] = False
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def set_lane_limits(world, **updates):
+    path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+    data = shipped_dict()
+    data["enabled"] = True
+    for key, value in updates.items():
+        data["limits"][key] = value
+        if key in data.get("unattended", {}) and data["unattended"][key] > value:
+            data["unattended"][key] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def reset_enabled_lane(world):
+    path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+    data = shipped_dict()
+    data["enabled"] = True
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_batch_decision_ingest(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        session = "sess-r20"
+        items = three_items(world, 200)
+        request_id, batch_id, tool_use_id, code, out = request_running_batch(
+            world, session, items,
+        )
+        result = arb.ingest_judge_result(completed_judge_payload(
+            request_id, tool_use_id, session, "ESCALATE", "review-items:1,3",
+        ))
+        batch, item_rows, budget, grants, events = batch_snapshot(batch_id)
+        item_state = {int(row["item_no"]): row["state"] for row in item_rows}
+        item_outcome = {int(row["item_no"]): row["outcome"] for row in item_rows}
+        reserved_n = sum(1 for row in budget if row["state"] == "RESERVED")
+        judged_events = [row for row in events if row["event"] == "review_batch_judged"]
+        grant_events = [row for row in events if row["event"] == "review_grant_issued"]
+        grant_details = [json.loads(row["detail_json"] or "{}") for row in grant_events]
+        full_tokens = [
+            row["grant_id"] for row in item_rows if row["grant_id"]
+        ]
+        leaked_token = any(
+            token in (row["detail_json"] or "")
+            for token in full_tokens
+            for row in grant_events
+        )
+        req_state = None
+        with arb._db() as conn:
+            req_state = conn.execute(
+                "SELECT state FROM requests WHERE request_id=?", (request_id,)
+            ).fetchone()["state"]
+        suite.check(
+            "R20",
+            "ESCALATE review-items:1,3 grants 1 and 3, rejects 2, two reservations, batch APPROVED",
+            code == 0
+            and result.get("decision") == "ESCALATE"
+            and batch is not None
+            and batch["state"] == "APPROVED"
+            and item_state.get(1) == "GRANTED"
+            and item_state.get(3) == "GRANTED"
+            and item_state.get(2) == "REJECTED"
+            and item_outcome.get(2) == "not_approved"
+            and reserved_n == 2
+            and len(grants) == 0
+            and req_state == "JUDGED_ESCALATE"
+            and int(item_rows[0]["grant_uses_left"] or 0) == 1
+            and item_rows[0]["grant_expires"] is not None
+            and item_rows[0]["binding_digest"]
+            and len(item_rows[0]["grant_id"] or "") == 32
+            and judged_events
+            and len(grant_events) == 2
+            and all(detail.get("lane") == "pr-review" for detail in grant_details)
+            and all(len(detail.get("grant_id") or "") == 8 for detail in grant_details)
+            and not leaked_token,
+            "result=%s batch=%s items=%s budget=%s grants=%s req=%s leaked=%s"
+            % (
+                result.get("decision"),
+                None if batch is None else batch["state"],
+                item_state,
+                reserved_n,
+                len(grants),
+                req_state,
+                leaked_token,
+            ),
+        )
+
+        for label, scope in (
+            ("empty suffix", "review-items:"),
+            ("duplicate item", "review-items:1,1"),
+            ("missing item", "review-items:9"),
+            ("wrong prefix", "items:1"),
+            ("empty string", ""),
+        ):
+            sess = "sess-r12-" + label.replace(" ", "-")
+            req_id, b_id, tu_id, _code, _out = request_running_batch(
+                world, sess, three_items(world, 210 + len(label)),
+            )
+            before_budget = 0
+            with arb._db() as conn:
+                before_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            closed = arb.ingest_judge_result(completed_judge_payload(
+                req_id, tu_id, sess, "ESCALATE", scope,
+            ))
+            batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+            req_state = None
+            with arb._db() as conn:
+                req_state = conn.execute(
+                    "SELECT state FROM requests WHERE request_id=?", (req_id,)
+                ).fetchone()["state"]
+                after_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            suite.check(
+                "R12",
+                "malformed scope %s is FAILED_CLOSED with no grants" % label,
+                closed.get("failed_closed") is True
+                and req_state == "FAILED_CLOSED"
+                and batch is not None
+                and batch["state"] == "FAILED_CLOSED"
+                and all(row["state"] != "GRANTED" for row in item_rows)
+                and after_budget == before_budget
+                and grants == [],
+                "result=%s req=%s batch=%s items=%s budget=%s/%s"
+                % (
+                    closed,
+                    req_state,
+                    None if batch is None else batch["state"],
+                    [row["state"] for row in item_rows],
+                    before_budget,
+                    after_budget,
+                ),
+            )
+
+        set_lane_limits(world, max_reviews_per_session=1)
+        sess = "sess-r14-session"
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, sess, three_items(world, 230),
+        )
+        arb.ingest_judge_result(completed_judge_payload(
+            req_id, tu_id, sess, "ESCALATE", "review-items:1,2,3",
+        ))
+        batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+        granted = [row for row in item_rows if row["state"] == "GRANTED"]
+        quota = [row for row in item_rows if row["outcome"] == "quota"]
+        suite.check(
+            "R14",
+            "session budget 1 of 3 approved yields 1 GRANTED and 2 REJECTED quota",
+            batch is not None
+            and batch["state"] == "APPROVED"
+            and len(granted) == 1
+            and len(quota) == 2
+            and len(budget) == 1
+            and grants == [],
+            "batch=%s granted=%s quota=%s budget=%s"
+            % (
+                None if batch is None else batch["state"],
+                len(granted),
+                len(quota),
+                len(budget),
+            ),
+        )
+
+        reset_enabled_lane(world)
+        day_used = 0
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                day_used = conn.execute(
+                    "SELECT COUNT(*) FROM review_budget WHERE utc_day=? AND state IN ('RESERVED','CONSUMED')",
+                    (lane.utc_day(datetime.datetime.now(datetime.timezone.utc).timestamp()),),
+                ).fetchone()[0]
+        set_lane_limits(world, max_reviews_per_day=int(day_used) + 1)
+        other = "sess-r14-other"
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, other, three_items(world, 240)[:1],
+        )
+        arb.ingest_judge_result(completed_judge_payload(
+            req_id, tu_id, other, "ESCALATE", "review-items:1",
+        ))
+        sess = "sess-r14-day"
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, sess, three_items(world, 243),
+        )
+        arb.ingest_judge_result(completed_judge_payload(
+            req_id, tu_id, sess, "ESCALATE", "review-items:1,2,3",
+        ))
+        batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+        granted = [row for row in item_rows if row["state"] == "GRANTED"]
+        quota = [row for row in item_rows if row["outcome"] == "quota"]
+        suite.check(
+            "R14",
+            "daily budget 1 across two sessions rejects the rest as quota",
+            batch is not None
+            and batch["state"] == "DENIED"
+            and len(granted) == 0
+            and len(quota) == 3
+            and grants == [],
+            "batch=%s granted=%s quota=%s budget=%s"
+            % (
+                None if batch is None else batch["state"],
+                len(granted),
+                len(quota),
+                len(budget),
+            ),
+        )
+
+        reset_enabled_lane(world)
+        for decision in ("CONTINUE", "RETRY", "STOP"):
+            sess = "sess-" + decision.lower()
+            req_id, b_id, tu_id, _code, _out = request_running_batch(
+                world, sess, three_items(world, 250 + len(decision)),
+            )
+            before_budget = 0
+            with arb._db() as conn:
+                before_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            result = arb.ingest_judge_result(completed_judge_payload(
+                req_id, tu_id, sess, decision,
+            ))
+            batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+            req_state = None
+            with arb._db() as conn:
+                req_state = conn.execute(
+                    "SELECT state FROM requests WHERE request_id=?", (req_id,)
+                ).fetchone()["state"]
+                after_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+            suite.check(
+                "DNY",
+                "%s denies the batch, rejects items, and reserves nothing" % decision,
+                result.get("decision") == decision
+                and req_state == "JUDGED_" + decision
+                and batch is not None
+                and batch["state"] == "DENIED"
+                and all(row["state"] == "REJECTED" for row in item_rows)
+                and all(row["outcome"] == "judge_" + decision for row in item_rows)
+                and after_budget == before_budget
+                and grants == [],
+                "result=%s req=%s batch=%s items=%s"
+                % (result.get("decision"), req_state, None if batch is None else batch["state"], [row["outcome"] for row in item_rows]),
+            )
+
+        sess = "sess-lane-off-ingest"
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, sess, three_items(world, 260),
+        )
+        disable_lane(world)
+        before_budget = 0
+        with arb._db() as conn:
+            before_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+        result = arb.ingest_judge_result(completed_judge_payload(
+            req_id, tu_id, sess, "ESCALATE", "review-items:1,2,3",
+        ))
+        batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+        req_state = None
+        with arb._db() as conn:
+            req_state = conn.execute(
+                "SELECT state FROM requests WHERE request_id=?", (req_id,)
+            ).fetchone()["state"]
+            after_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+        suite.check(
+            "OFF",
+            "lane off at ingest denies the batch and reserves nothing",
+            result.get("decision") == "ESCALATE"
+            and req_state == "JUDGED_ESCALATE"
+            and batch is not None
+            and batch["state"] == "DENIED"
+            and all(row["state"] == "REJECTED" and row["outcome"] == "lane_off" for row in item_rows)
+            and after_budget == before_budget
+            and grants == [],
+            "result=%s req=%s batch=%s items=%s budget=%s/%s"
+            % (
+                result.get("decision"),
+                req_state,
+                None if batch is None else batch["state"],
+                [row["outcome"] for row in item_rows],
+                before_budget,
+                after_budget,
+            ),
+        )
+
+        enable_lane(world)
+        sess = "sess-r32"
+        before = global_session_counters(sess)
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, sess, three_items(world, 270),
+        )
+        arb.ingest_judge_result(completed_judge_payload(
+            req_id, tu_id, sess, "ESCALATE", "review-items:1,3",
+        ))
+        after_cycle = global_session_counters(sess)
+        seeded = arb.register_candidate(
+            session_id=sess,
+            task_id="global-worker",
+            trigger="T04",
+            reason_code="REPEATED_DISTINCT_FAILURE",
+            summary="global worker after lane cycle",
+        )
+        global_id = seeded["request"]["request_id"]
+        promoted = arb.promote_pending(global_id)
+        begun = arb.begin_judge_reference(sess, global_id, "judge-" + global_id)
+        global_result = arb.ingest_judge_result(completed_judge_payload(
+            global_id, "judge-" + global_id, sess, "ESCALATE", "analysis only",
+        ))
+        after_global = global_session_counters(sess)
+        global_grant_n = 0
+        global_state = None
+        with arb._db() as conn:
+            global_state = conn.execute(
+                "SELECT state FROM requests WHERE request_id=?", (global_id,)
+            ).fetchone()["state"]
+            global_grant_n = conn.execute(
+                "SELECT COUNT(*) FROM grants WHERE request_id=?", (global_id,)
+            ).fetchone()[0]
+        suite.check(
+            "R32",
+            "lane cycle leaves global counters unchanged; a later non-lane ESCALATE still gets a grant",
+            before == after_cycle
+            and after_cycle["grants"] == 0
+            and after_cycle["grant_ready"] == 0
+            and isinstance(promoted, dict)
+            and isinstance(begun, dict)
+            and global_result.get("decision") == "ESCALATE"
+            and global_state == "GRANT_READY"
+            and global_grant_n == 1
+            and after_global["grants"] == before["grants"] + 1
+            and after_global["grant_ready"] == before["grant_ready"] + 1,
+            "before=%s after_cycle=%s after_global=%s state=%s grants=%s begun=%s"
+            % (before, after_cycle, after_global, global_state, global_grant_n, None if begun is None else begun.get("state")),
+        )
+
+        sess = "sess-handback"
+        req_id, b_id, tu_id, _code, _out = request_running_batch(
+            world, sess, three_items(world, 280),
+        )
+        agent_id = "a" + "c" * 16
+        arb.ingest_judge_result(async_judge_payload(tu_id, sess, agent_id))
+        handed = arb.ingest_handback_decision(handback_payload(
+            sess, agent_id, req_id, "ESCALATE", "review-items:1,3",
+        ))
+        batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
+        item_state = {int(row["item_no"]): row["state"] for row in item_rows}
+        req_state = None
+        with arb._db() as conn:
+            req_state = conn.execute(
+                "SELECT state FROM requests WHERE request_id=?", (req_id,)
+            ).fetchone()["state"]
+        suite.check(
+            "HB",
+            "handback ingest routes REVIEW_BATCH to the lane",
+            handed.get("decision") == "ESCALATE"
+            and req_state == "JUDGED_ESCALATE"
+            and batch is not None
+            and batch["state"] == "APPROVED"
+            and item_state.get(1) == "GRANTED"
+            and item_state.get(3) == "GRANTED"
+            and item_state.get(2) == "REJECTED"
+            and grants == [],
+            "result=%s req=%s batch=%s items=%s" % (
+                handed.get("decision"),
+                req_state,
+                None if batch is None else batch["state"],
+                item_state,
+            ),
+        )
+
+        now = utc_ts(2026, 12, 10, 20, 0, 0)
+        policy = lane.load_lane_policy()
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                lane.ensure_lane_schema(conn)
+                insert_batch(conn, "b-s5-exp", "sess-sw-s5", "APPROVED", now - 100, now + 600)
+                insert_item(conn, "b-s5-exp", 1, "GRANTED", now, grant_expires=now - 1)
+                lane.reserve(conn, lane.effective_lane_limits(policy), "sess-sw-s5", "b-s5-exp", [1], now)
+                lane.sweep_lane(conn, policy, now)
+                item = conn.execute(
+                    "SELECT state FROM review_items WHERE batch_id=? AND item_no=1",
+                    ("b-s5-exp",),
+                ).fetchone()
+                budget_row = conn.execute(
+                    "SELECT state FROM review_budget WHERE batch_id=? AND item_no=1",
+                    ("b-s5-exp",),
+                ).fetchone()
+        suite.check(
+            "SW",
+            "sweep_lane expires a grant past grant_expires and releases its reservation",
+            item is not None
+            and item["state"] == "GRANT_EXPIRED"
+            and budget_row is not None
+            and budget_row["state"] == "RELEASED",
+            "item=%s budget=%s" % (
+                None if item is None else item["state"],
+                None if budget_row is None else budget_row["state"],
+            ),
+        )
+
+        project = world.root / "judge-proj"
+        project.mkdir()
+        dest = world.home / ".claude" / "agents" / "opus-judge.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT.parent / "agents" / "opus-judge.md", dest)
+        status = _agent_model.judge_definition_status({"cwd": str(project)}, "opus-judge")
+        text = dest.read_text(encoding="utf-8")
+        suite.check(
+            "REG",
+            "edited real opus-judge.md still has a valid judge identity",
+            status == "ok"
+            and text.startswith("---\nname: opus-judge\n")
+            and "model: opus\n" in text.split("---", 2)[1]
+            and "tools: Read\n" in text.split("---", 2)[1]
+            and "candidate_type: REVIEW_BATCH" in text,
+            "status=%s" % status,
+        )
+    finally:
+        world.close()
+
+
 def main():
     suite = Suite()
     test_policy(suite)
@@ -2176,6 +2865,7 @@ def main():
     test_cli_lane_off(suite)
     test_cli_status_list(suite)
     test_cli_s4_fixes(suite)
+    test_batch_decision_ingest(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:
         print("Failures:")
