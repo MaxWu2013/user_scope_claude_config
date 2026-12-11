@@ -12,6 +12,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -29,6 +30,8 @@ import _review_lane as lane
 
 POLICY = ROOT / "data" / "opus-arbitration-policy.json"
 LANE_POLICY = ROOT / "data" / "opus-pr-review-policy.json"
+GATE = ROOT / "opus-arbitration-gate.py"
+GLOBAL_POLICY_SHA = "4aece413f9b41b3e89bf94a643422c48b4514dd3ea8a46c8b82b53bcd6514c74"
 ENV_KEYS = (
     "CLAUDE_ROUTING",
     "CLAUDE_ROUTING_MODE",
@@ -3021,6 +3024,656 @@ def test_batch_decision_ingest(suite):
         world.close()
 
 
+class _Proc:
+    def __init__(self, code, stdout, stderr):
+        self.returncode = code
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def run_gate(payload, extra=None):
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return subprocess.run(
+        [sys.executable, str(GATE)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+
+def _load_gate():
+    spec = importlib.util.spec_from_file_location(
+        "opus_gate_review_lane", ROOT / "opus-arbitration-gate.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def run_gate_inprocess(gate, payload, extra=None):
+    saved = dict(os.environ)
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+    sys.stdin = io.StringIO(json.dumps(payload))
+    sys.stdout = io.StringIO()
+    sys.stderr = io.StringIO()
+    os.environ.clear()
+    os.environ.update(env)
+    try:
+        code = gate.main()
+        return _Proc(code, sys.stdout.getvalue(), sys.stderr.getvalue())
+    finally:
+        sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def verdict(proc):
+    if proc.returncode != 0:
+        return "exit:%s" % proc.returncode, proc.stderr
+    text = proc.stdout.strip()
+    if text == "":
+        if proc.stderr != "":
+            return "stderr", proc.stderr
+        return "allow", ""
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return "bad-json", text
+    hook = data.get("hookSpecificOutput") or {}
+    return hook.get("permissionDecision"), hook.get("permissionDecisionReason") or ""
+
+
+def install_test_reviewer(world, tools="Read, Grep, Glob", model="opus"):
+    path = world.home / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+    _write_reviewer(path, name=REVIEWER_NAME, model=model, tools=tools)
+    return path
+
+
+def ensure_project(world):
+    project = world.root / "project"
+    project.mkdir(parents=True, exist_ok=True)
+    return project
+
+
+def grant_header(batch_id, item):
+    return (
+        "REVIEW-GRANT batch=%s item=%s repo=%s pr=%s base=%s head=%s inputs=%s digest=%s"
+        % (
+            batch_id,
+            int(item["item_no"]),
+            item["repo"],
+            int(item["pr"]),
+            item["base_sha"],
+            item["head_sha"],
+            item["input_dir"],
+            item["input_digest"],
+        )
+    )
+
+
+def reviewer_payload(
+    project,
+    session_id,
+    prompt,
+    tool_use_id,
+    background=False,
+    subagent=REVIEWER_NAME,
+    model=None,
+    agent_id=None,
+):
+    tool_input = {
+        "description": "Opus review",
+        "prompt": prompt,
+        "subagent_type": subagent,
+        "run_in_background": background,
+    }
+    if model is not None:
+        tool_input["model"] = model
+    data = {
+        "session_id": session_id,
+        "cwd": str(project),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Agent",
+        "tool_input": tool_input,
+        "tool_use_id": tool_use_id,
+    }
+    if agent_id:
+        data["agent_id"] = agent_id
+    return data
+
+
+def item_map(batch_id):
+    _batch, items, _budget, _grants, _events = batch_snapshot(batch_id)
+    return {int(row["item_no"]): dict(row) for row in items}
+
+
+def lane_table_counts():
+    with arb._db() as conn:
+        names = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        batches = 0
+        items = 0
+        budget = 0
+        if "review_batches" in names:
+            batches = conn.execute("SELECT COUNT(*) FROM review_batches").fetchone()[0]
+        if "review_items" in names:
+            items = conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0]
+        if "review_budget" in names:
+            budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
+        return {
+            "batches": int(batches),
+            "budget": int(budget),
+            "items": int(items),
+        }
+
+
+def item_state_snapshot(batch_id):
+    with arb._db() as conn:
+        rows = list(conn.execute(
+            """SELECT item_no, state, grant_uses_left, tool_use_id
+               FROM review_items WHERE batch_id=? ORDER BY item_no""",
+            (batch_id,),
+        ))
+        return [
+            (
+                int(row["item_no"]),
+                row["state"],
+                row["grant_uses_left"],
+                row["tool_use_id"],
+            )
+            for row in rows
+        ]
+
+
+def denied_codes():
+    with arb._db() as conn:
+        rows = list(conn.execute(
+            "SELECT detail_json FROM events WHERE event='review_denied' ORDER BY id"
+        ))
+    codes = []
+    for row in rows:
+        try:
+            detail = json.loads(row["detail_json"] or "{}")
+        except json.JSONDecodeError:
+            detail = {}
+        codes.append(detail.get("code"))
+    return codes
+
+
+def budget_states(batch_id):
+    with arb._db() as conn:
+        return [
+            row["state"]
+            for row in conn.execute(
+                "SELECT state FROM review_budget WHERE batch_id=? ORDER BY item_no",
+                (batch_id,),
+            )
+        ]
+
+
+def grant_batch(world, session, items, scope=None):
+    request_id, batch_id, tool_use_id, code, out = request_running_batch(
+        world, session, items,
+    )
+    if scope is None:
+        nos = ",".join(str(i + 1) for i in range(len(items)))
+        scope = "review-items:%s" % nos
+    result = arb.ingest_judge_result(completed_judge_payload(
+        request_id, tool_use_id, session, "ESCALATE", scope,
+    ))
+    return request_id, batch_id, result
+
+
+def launch_item(project, session, batch_id, item, tool_use_id, **kwargs):
+    prompt = grant_header(batch_id, item) + "\nreview this PR"
+    payload = reviewer_payload(
+        project, session, prompt, tool_use_id, **kwargs
+    )
+    return verdict(run_gate(payload))
+
+
+def test_gate_launch(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+
+        sess = "sess-r01"
+        items = three_items(world, 400)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1,3",
+        )
+        before_counts = lane_table_counts()
+        before_states = item_state_snapshot(batch_id)
+        for flag, label in ((False, "foreground"), (True, "background")):
+            kind, reason = verdict(run_gate(reviewer_payload(
+                project, sess, "review without a grant header", "tu-r01-" + label,
+                background=flag,
+            )))
+            suite.check(
+                "R01",
+                "reviewer launch %s with no header is denied and creates no lane rows" % label,
+                kind == "deny"
+                and reason.startswith("REVIEW_GRANT_MISSING")
+                and lane_table_counts() == before_counts
+                and item_state_snapshot(batch_id) == before_states,
+                "kind=%s reason=%s counts=%s states=%s" % (
+                    kind, reason, lane_table_counts(), item_state_snapshot(batch_id),
+                ),
+            )
+
+        granted = item_map(batch_id)
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[1], "tu-r21",
+        )
+        kind_replay, reason_replay = launch_item(
+            project, sess, batch_id, granted[1], "tu-r21",
+        )
+        uses = None
+        budget = budget_states(batch_id)
+        with arb._db() as conn:
+            uses = conn.execute(
+                "SELECT grant_uses_left, state FROM review_items WHERE batch_id=? AND item_no=1",
+                (batch_id,),
+            ).fetchone()
+        consumed_n = sum(1 for state in budget if state == "CONSUMED")
+        suite.check(
+            "R21",
+            "same tool_use_id replay is allowed and consumed once",
+            kind == "allow"
+            and kind_replay == "allow"
+            and uses is not None
+            and uses["state"] == "LAUNCHED"
+            and int(uses["grant_uses_left"] or 0) == 0
+            and consumed_n == 1,
+            "first=%s replay=%s/%s uses=%s budget=%s" % (
+                kind, kind_replay, reason_replay, None if uses is None else dict(uses), budget,
+            ),
+        )
+
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[1], "tu-r02",
+        )
+        suite.check(
+            "R02",
+            "second launch of the same grant with a new tool_use_id is REVIEW_GRANT_MISSING",
+            kind == "deny" and reason.startswith("REVIEW_GRANT_MISSING"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
+        rejected2 = item_map(batch_id)[2]
+        kind2, reason2 = verdict(run_gate(reviewer_payload(
+            project, sess, grant_header(batch_id, rejected2) + "\n", "tu-r03-hdr",
+        )))
+        bad_head = dict(granted[3])
+        bad_head["head_sha"] = "c" * 40
+        kind3, reason3 = verdict(run_gate(reviewer_payload(
+            project, sess, grant_header(batch_id, bad_head) + "\n", "tu-r03-head",
+        )))
+        suite.check(
+            "R03",
+            "item-1 grant with an item-2 header, and a changed head, are REVIEW_SCOPE_MISMATCH",
+            kind2 == "deny"
+            and reason2.startswith("REVIEW_SCOPE_MISMATCH")
+            and kind3 == "deny"
+            and reason3.startswith("REVIEW_SCOPE_MISMATCH"),
+            "item2=%s/%s head=%s/%s" % (kind2, reason2, kind3, reason3),
+        )
+
+        shadow = project / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        _write_reviewer(shadow, tools="Read")
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r04",
+        )
+        suite.check(
+            "R04",
+            "project-shadowed reviewer is REVIEWER_SHADOWED",
+            kind == "deny" and reason.startswith("REVIEWER_SHADOWED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        shadow.unlink()
+
+        user_file = world.home / ".claude" / "agents" / ("%s.md" % REVIEWER_NAME)
+        for tools, label in (
+            ("Read", "Read only"),
+            ("Read, Grep, Glob, Bash", "extra Bash"),
+            ("[]", "empty tools"),
+        ):
+            _write_reviewer(user_file, tools=tools)
+            kind, reason = launch_item(
+                project, sess, batch_id, granted[3], "tu-r05-" + label.replace(" ", ""),
+            )
+            suite.check(
+                "R05",
+                "invalid reviewer tools (%s) are REVIEWER_DEFINITION_INVALID" % label,
+                kind == "deny" and reason.startswith("REVIEWER_DEFINITION_INVALID"),
+                "kind=%s reason=%s" % (kind, reason),
+            )
+        _write_reviewer(user_file, extra="disallowedTools: Bash")
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r05-disallowed",
+        )
+        suite.check(
+            "R05",
+            "disallowedTools makes the reviewer REVIEWER_DEFINITION_INVALID",
+            kind == "deny" and reason.startswith("REVIEWER_DEFINITION_INVALID"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        _write_reviewer(user_file, model="sonnet")
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r05-model",
+        )
+        suite.check(
+            "R05",
+            "non-opus reviewer model is REVIEWER_DEFINITION_INVALID",
+            kind == "deny" and reason.startswith("REVIEWER_DEFINITION_INVALID"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        install_test_reviewer(world)
+
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r06", model="opus",
+        )
+        suite.check(
+            "R06",
+            "model param on a reviewer call is REVIEW_MODEL_OVERRIDE_DENIED",
+            kind == "deny" and reason.startswith("REVIEW_MODEL_OVERRIDE_DENIED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
+        header = grant_header(batch_id, granted[3]) + "\n"
+        for other in ("general-purpose", "sonnet-pr-reviewer"):
+            kind, reason = verdict(run_gate(reviewer_payload(
+                project, sess, header, "tu-r07-" + other,
+                subagent=other, model="opus",
+            )))
+            suite.check(
+                "R07",
+                "REVIEW-GRANT on %s with model opus is never allowed" % other,
+                kind == "deny"
+                and (
+                    reason.startswith("REVIEW_AGENT_MISMATCH")
+                    or reason.startswith("ARBITRATION_REQUIRED")
+                ),
+                "kind=%s reason=%s" % (kind, reason),
+            )
+
+        kind, reason = verdict(run_gate(reviewer_payload(
+            project, sess, header, "tu-r15", agent_id="nested-agent-1",
+        )))
+        suite.check(
+            "R15",
+            "nested reviewer launch is OPUS_NESTED_DENIED",
+            kind == "deny" and reason.startswith("OPUS_NESTED_DENIED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
+        diff_path = Path(granted[3]["input_dir"]) / "pr.diff"
+        original_diff = diff_path.read_text(encoding="utf-8")
+        diff_path.write_text(original_diff + "x", encoding="utf-8")
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r17",
+        )
+        suite.check(
+            "R17",
+            "changed pr.diff after approval is REVIEW_INPUT_CHANGED",
+            kind == "deny" and reason.startswith("REVIEW_INPUT_CHANGED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        diff_path.write_text(original_diff, encoding="utf-8")
+
+        disable_lane(world)
+        kind_bg, reason_bg = verdict(run_gate(reviewer_payload(
+            project, sess, header, "tu-r11-bg", background=True,
+        )))
+        kind_fg, reason_fg = verdict(run_gate(reviewer_payload(
+            project, sess, header, "tu-r11-fg", background=False,
+        )))
+        suite.check(
+            "R11",
+            "lane disabled sends the reviewer down the global path",
+            kind_bg == "deny"
+            and reason_bg.startswith("OPUS_BACKGROUND_DENIED")
+            and kind_fg == "deny"
+            and (
+                reason_fg.startswith("ARBITRATION_REQUIRED")
+                or reason_fg.startswith("OPUS_BACKGROUND_DENIED")
+            ),
+            "bg=%s/%s fg=%s/%s" % (kind_bg, reason_bg, kind_fg, reason_fg),
+        )
+        enable_lane(world)
+
+        arb.write_switch("disabled")
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r11-sw",
+        )
+        suite.check(
+            "R11",
+            "global switch off does not lane-allow a reviewer",
+            kind == "deny" and reason.startswith("OPUS_DENIED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        arb.write_switch("active")
+
+        policy_path = world.home / ".claude" / "hooks" / "data" / "opus-arbitration-policy.json"
+        saved_policy = policy_path.read_text(encoding="utf-8")
+        policy_path.unlink()
+        kind, reason = launch_item(
+            project, sess, batch_id, granted[3], "tu-r11-pol",
+        )
+        suite.check(
+            "R11",
+            "missing global policy does not lane-allow a reviewer",
+            kind == "deny" and reason.startswith("OPUS_DENIED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        policy_path.write_text(saved_policy, encoding="utf-8")
+
+        kind_strict, reason_strict = verdict(run_gate(
+            reviewer_payload(
+                project, sess, grant_header(batch_id, granted[3]) + "\n",
+                "tu-r11-strict2",
+            ),
+            extra={"CLAUDE_ROUTING_MODE": "strict"},
+        ))
+        suite.check(
+            "R11",
+            "strict mode does not lane-allow a reviewer",
+            kind_strict == "deny" and reason_strict.startswith("OPUS_DENIED"),
+            "kind=%s reason=%s" % (kind_strict, reason_strict),
+        )
+
+        kind, reason = verdict(run_gate(reviewer_payload(
+            project, sess, "plain opus worker", "tu-r31",
+            subagent="general-purpose", model="opus", background=True,
+        )))
+        suite.check(
+            "R31",
+            "general-purpose model opus run_in_background stays OPUS_BACKGROUND_DENIED",
+            kind == "deny" and reason.startswith("OPUS_BACKGROUND_DENIED"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
+        sess32 = "sess-r32"
+        before32 = global_session_counters(sess32)
+        items32 = three_items(world, 430)
+        _req32, batch32, _res32 = grant_batch(
+            world, sess32, items32, scope="review-items:1",
+        )
+        granted32 = item_map(batch32)
+        kind32, reason32 = launch_item(
+            project, sess32, batch32, granted32[1], "tu-r32",
+        )
+        after32 = global_session_counters(sess32)
+        suite.check(
+            "R32",
+            "a full launch cycle leaves global grant, judgment and worker counters unchanged",
+            kind32 == "allow" and before32 == after32,
+            "kind=%s reason=%s before=%s after=%s" % (kind32, reason32, before32, after32),
+        )
+
+        shipped = hashlib.sha256(POLICY.read_bytes()).hexdigest()
+        live = hashlib.sha256(
+            (world.home / ".claude" / "hooks" / "data" / "opus-arbitration-policy.json").read_bytes()
+        ).hexdigest()
+        suite.check(
+            "R33",
+            "global policy file is byte-identical",
+            shipped == GLOBAL_POLICY_SHA and live == GLOBAL_POLICY_SHA,
+            "shipped=%s live=%s" % (shipped, live),
+        )
+
+        set_lane_limits(
+            world,
+            max_concurrent_reviewers_per_session=2,
+            max_items_per_batch=4,
+            max_batches_per_session=4,
+            max_batch_judgments_per_session=4,
+            max_reviews_per_session=8,
+            max_reviews_per_day=20,
+        )
+        seq_sess = "sess-r08-seq"
+        seq_items = three_items(world, 490)
+        _req_s, batch_s, _res_s = grant_batch(
+            world, seq_sess, seq_items, scope="review-items:1,2,3",
+        )
+        granted_s = item_map(batch_s)
+        k1, r1 = launch_item(project, seq_sess, batch_s, granted_s[1], "tu-r08-s1")
+        k2, r2 = launch_item(project, seq_sess, batch_s, granted_s[2], "tu-r08-s2")
+        k3, r3 = launch_item(project, seq_sess, batch_s, granted_s[3], "tu-r08-s3")
+        suite.check(
+            "R08",
+            "a third concurrent launch is REVIEW_CONCURRENCY_LIMIT",
+            k1 == "allow"
+            and k2 == "allow"
+            and k3 == "deny"
+            and r3.startswith("REVIEW_CONCURRENCY_LIMIT"),
+            "first=%s/%s second=%s/%s third=%s/%s" % (k1, r1, k2, r2, k3, r3),
+        )
+
+        conc_sess = "sess-r08"
+        items_a = three_items(world, 500)
+        items_b = three_items(world, 510)
+        _req_a, batch_a, _res_a = grant_batch(
+            world, conc_sess, items_a, scope="review-items:1,2,3",
+        )
+        _req_b, batch_b, _res_b = grant_batch(
+            world, conc_sess, items_b, scope="review-items:1,2,3",
+        )
+        granted_a = item_map(batch_a)
+        granted_b = item_map(batch_b)
+        launches = (
+            (batch_a, granted_a[1], "tu-r08-a1"),
+            (batch_a, granted_a[2], "tu-r08-a2"),
+            (batch_a, granted_a[3], "tu-r08-a3"),
+            (batch_b, granted_b[1], "tu-r08-b1"),
+            (batch_b, granted_b[2], "tu-r08-b2"),
+            (batch_b, granted_b[3], "tu-r08-b3"),
+        )
+
+        def _one(spec):
+            batch, item, tu_id = spec
+            return launch_item(project, conc_sess, batch, item, tu_id)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(_one, launches))
+        allowed = [item for item in results if item[0] == "allow"]
+        launched_n = 0
+        with arb._db() as conn:
+            launched_n = conn.execute(
+                """SELECT COUNT(*) FROM review_items
+                   WHERE batch_id IN (?, ?) AND state='LAUNCHED'""",
+                (batch_a, batch_b),
+            ).fetchone()[0]
+        suite.check(
+            "R08",
+            "2 threads x 3 launches allow at most 2 while none has finished",
+            len(allowed) <= 2 and int(launched_n) <= 2,
+            "allowed=%s launched=%s results=%s" % (len(allowed), launched_n, results),
+        )
+
+        reset_enabled_lane(world)
+        install_test_reviewer(world)
+        set_lane_limits(
+            world,
+            max_reviews_per_session=8,
+            max_reviews_per_day=40,
+            max_batches_per_session=4,
+            max_batch_judgments_per_session=4,
+        )
+        unatt_sess = "sess-r16"
+        unatt_items = three_items(world, 520)
+        _req_u, batch_u, _res_u = grant_batch(
+            world, unatt_sess, unatt_items, scope="review-items:1,3",
+        )
+        granted_u = item_map(batch_u)
+        kind1, reason1 = verdict(run_gate(
+            reviewer_payload(
+                project, unatt_sess, grant_header(batch_u, granted_u[1]) + "\n",
+                "tu-r16-1",
+            ),
+            extra={"CLAUDE_ROUTING_UNATTENDED": "1"},
+        ))
+        kind2, reason2 = verdict(run_gate(
+            reviewer_payload(
+                project, unatt_sess, grant_header(batch_u, granted_u[3]) + "\n",
+                "tu-r16-2",
+            ),
+            extra={"CLAUDE_ROUTING_UNATTENDED": "1"},
+        ))
+        suite.check(
+            "R16",
+            "unattended mode applies concurrency limit 1",
+            kind1 == "allow"
+            and kind2 == "deny"
+            and reason2.startswith("REVIEW_CONCURRENCY_LIMIT"),
+            "first=%s/%s second=%s/%s" % (kind1, reason1, kind2, reason2),
+        )
+
+        boom_sess = "sess-boom"
+        payload_boom = reviewer_payload(
+            project, boom_sess, "REVIEW-GRANT placeholder", "tu-boom",
+        )
+        gate = _load_gate()
+        original = lane.gate_launch
+
+        def _boom(*_args, **_kwargs):
+            raise RuntimeError("injected failure")
+
+        lane.gate_launch = _boom
+        try:
+            proc = run_gate_inprocess(gate, payload_boom)
+        finally:
+            lane.gate_launch = original
+        kind, reason = verdict(proc)
+        suite.check(
+            "ERR",
+            "exception inside gate_launch is REVIEW_LANE_ERROR and never allow",
+            kind == "deny"
+            and reason.startswith("REVIEW_LANE_ERROR")
+            and '"permissionDecision": "allow"' not in proc.stdout
+            and '"permissionDecision":"allow"' not in proc.stdout,
+            "kind=%s reason=%s stdout=%s" % (kind, reason, proc.stdout[:200]),
+        )
+    finally:
+        world.close()
+
+
 def main():
     suite = Suite()
     test_policy(suite)
@@ -3039,6 +3692,7 @@ def main():
     test_cli_status_list(suite)
     test_cli_s4_fixes(suite)
     test_batch_decision_ingest(suite)
+    test_gate_launch(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:
         print("Failures:")

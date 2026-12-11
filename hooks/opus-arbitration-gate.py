@@ -519,9 +519,29 @@ def _agent(data, proved):
             return _deny_agent(data, "JUDGE_DEFINITION_INVALID")
     prompt = _prompt(tool_input)
     grant_ref = None if is_judge else arb.grant_reference_id(prompt)
+    first_line = prompt.splitlines()[0] if prompt else ""
+    maybe_lane = first_line.startswith("REVIEW-GRANT ") or subagent_type == "opus-pr-reviewer"
+    review_lane = None
+    if maybe_lane:
+        try:
+            import _review_lane as review_lane
+        except Exception:
+            review_lane = None
     if not is_judge and grant_ref is None and not _agent_model.opus_possible(res):
-        proved["non_opus"] = True
-        return 0
+        # A reviewer whose file is not Opus still hits lane identity when the
+        # lane is active (R05 model-not-opus). Otherwise keep the non-Opus allow.
+        lane_handles = False
+        if review_lane is not None:
+            try:
+                lane_policy = review_lane.load_lane_policy()
+                if review_lane.is_lane_launch(tool_input, lane_policy):
+                    active, _why = review_lane.lane_active(lane_policy, policy)
+                    lane_handles = bool(active)
+            except Exception:
+                lane_handles = False
+        if not lane_handles:
+            proved["non_opus"] = True
+            return 0
     _note_legacy(session_id, arb.project_of(data))
     switch = arb.read_switch()
     if switch != "active":
@@ -531,6 +551,39 @@ def _agent(data, proved):
     mode, _source = resolve_routing_mode()
     if mode == "strict":
         return _deny_agent(data, "OPUS_DENIED mode=strict; use sonnet/haiku")
+    if review_lane is not None:
+        try:
+            lane_policy = review_lane.load_lane_policy()
+            if review_lane.is_lane_launch(tool_input, lane_policy):
+                active, why = review_lane.lane_active(lane_policy, policy)
+                if why == "lane_check_error":
+                    try:
+                        arb.record_event(
+                            "review_denied",
+                            session_id=session_id,
+                            project=arb.project_of(data),
+                            extra={"code": "lane_check_error", "lane": "pr-review"},
+                        )
+                    except Exception:
+                        pass
+                elif active:
+                    try:
+                        agent_id = data.get("agent_id")
+                        if isinstance(agent_id, str) and agent_id.strip():
+                            return _deny_agent(data, "OPUS_NESTED_DENIED")
+                        launched = review_lane.gate_launch(data, tool_input, time.time())
+                        if isinstance(launched, dict) and launched.get("allow") is True:
+                            return 0
+                        reason = "REVIEW_LANE_ERROR"
+                        if isinstance(launched, dict):
+                            code = launched.get("reason")
+                            if isinstance(code, str) and code:
+                                reason = code
+                        return _deny_agent(data, reason)
+                    except Exception:
+                        return _deny_agent(data, "REVIEW_LANE_ERROR")
+        except Exception:
+            pass
     if _background(tool_input) and grant_ref is None:
         return _deny_agent(data, "OPUS_BACKGROUND_DENIED")
     agent_id = data.get("agent_id")

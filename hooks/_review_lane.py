@@ -567,8 +567,19 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 _SCOPE_RE = re.compile(r"^review-items:[0-9]+(?:,[0-9]+)*$")
+_GRANT_HEADER_RE = re.compile(
+    r"^REVIEW-GRANT batch=(\S+) item=(\d+) repo=(\S+) pr=(\d+) "
+    r"base=([0-9a-f]{40}) head=([0-9a-f]{40}) inputs=(\S+) digest=([0-9a-f]{64})$"
+)
 _REQUIRED_BUNDLE = ("meta.json", "pr.diff", "changed_files.txt")
 _DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_REVIEWER_IDENTITY_TOOLS = frozenset({"Read", "Grep", "Glob"})
+_LAUNCHED_OR_LATER = frozenset({
+    "LAUNCHED",
+    "COMPLETED",
+    "FAILED",
+    "LEASE_EXPIRED",
+})
 
 
 class ReviewCliError(Exception):
@@ -1525,6 +1536,255 @@ def apply_batch_decision(conn, request, decision, now):
         batch_id=batch_id,
         **fields,
     )
+
+
+def is_lane_launch(tool_input, policy):
+    """True when subagent_type is the reviewer, or the prompt starts REVIEW-GRANT."""
+    if not isinstance(tool_input, dict):
+        return False
+    subagent = tool_input.get("subagent_type")
+    if isinstance(subagent, str) and subagent.strip():
+        subagent = subagent.strip()
+    else:
+        subagent = "general-purpose"
+    reviewer = None
+    if isinstance(policy, dict):
+        reviewer = policy.get("reviewer_agent_type")
+    if isinstance(reviewer, str) and reviewer and subagent == reviewer:
+        return True
+    prompt = tool_input.get("prompt")
+    if not isinstance(prompt, str) or prompt == "":
+        return False
+    first = prompt.splitlines()[0] if prompt else ""
+    return first.startswith("REVIEW-GRANT ")
+
+
+def _launch_denied(session_id, code, extra=None, conn=None):
+    """Write review_denied (no prompt text) and return a deny result."""
+    payload = {"code": code}
+    if extra:
+        for key, value in extra.items():
+            if key in ("prompt", "message", "content", "text", "command"):
+                continue
+            payload[key] = value
+    if conn is not None:
+        _lane_event(conn, "review_denied", session_id=session_id, extra=payload)
+    else:
+        with arb._db() as db:
+            with arb._Tx(db):
+                ensure_lane_schema(db)
+                _lane_event(db, "review_denied", session_id=session_id, extra=payload)
+    return {"allow": False, "reason": code}
+
+
+def _header_first_line(tool_input):
+    prompt = tool_input.get("prompt") if isinstance(tool_input, dict) else ""
+    if not isinstance(prompt, str) or prompt == "":
+        return ""
+    return prompt.splitlines()[0] if prompt else ""
+
+
+def _revalidate_header_bundle(inputs, digest):
+    """Re-run the s4 bundle validator at inputs and check the header digest.
+
+    Identity fields (repo, pr, base, head) are taken from meta.json so a
+    header with a swapped head still reaches the in-transaction binding
+    check (REVIEW_SCOPE_MISMATCH) instead of failing here.
+    """
+    meta_blob = _read_regular_file(os.path.join(inputs, "meta.json"), 65536)
+    if meta_blob is None:
+        return None, "meta.json is unreadable"
+    try:
+        meta = json.loads(meta_blob.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None, "meta.json is not JSON"
+    if not isinstance(meta, dict):
+        return None, "meta.json is not JSON"
+    items, reason = validate_manifest(
+        {
+            "schema_version": 1,
+            "items": [
+                {
+                    "repo": meta.get("repo"),
+                    "pr": meta.get("pr"),
+                    "base_sha": meta.get("base_sha"),
+                    "head_sha": meta.get("head_sha"),
+                    "input_dir": inputs,
+                    "input_digest": digest,
+                }
+            ],
+        },
+        1,
+    )
+    return items, reason
+
+
+def gate_launch(payload, tool_input, now):
+    """Allow or deny one opus-pr-reviewer launch. Fail closed. Never raises to allow."""
+    session_id = ""
+    if isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
+        session_id = payload["session_id"]
+    if not isinstance(tool_input, dict):
+        tool_input = {}
+    policy = load_lane_policy()
+    reviewer_type = "opus-pr-reviewer"
+    if isinstance(policy, dict) and isinstance(policy.get("reviewer_agent_type"), str):
+        reviewer_type = policy["reviewer_agent_type"] or reviewer_type
+
+    subagent = tool_input.get("subagent_type")
+    if isinstance(subagent, str) and subagent.strip():
+        subagent = subagent.strip()
+    else:
+        subagent = "general-purpose"
+    if subagent != reviewer_type:
+        return _launch_denied(session_id, "REVIEW_AGENT_MISMATCH")
+
+    import _agent_model as agent_model
+    status = agent_model.reviewer_definition_status(
+        "opus-pr-reviewer",
+        _REVIEWER_IDENTITY_TOOLS,
+        payload if isinstance(payload, dict) else None,
+    )
+    if status == "shadowed":
+        return _launch_denied(session_id, "REVIEWER_SHADOWED")
+    if status != "ok":
+        return _launch_denied(session_id, "REVIEWER_DEFINITION_INVALID")
+
+    if "model" in tool_input:
+        return _launch_denied(session_id, "REVIEW_MODEL_OVERRIDE_DENIED")
+
+    match = _GRANT_HEADER_RE.fullmatch(_header_first_line(tool_input))
+    if match is None:
+        return _launch_denied(session_id, "REVIEW_GRANT_MISSING")
+
+    batch_id, item_s, repo, pr_s, base, head, inputs, digest = match.groups()
+    item_no = int(item_s)
+    pr = int(pr_s)
+
+    items, _reason = _revalidate_header_bundle(inputs, digest)
+    if items is None:
+        return _launch_denied(session_id, "REVIEW_INPUT_CHANGED")
+
+    tool_use_id = ""
+    if isinstance(payload, dict) and isinstance(payload.get("tool_use_id"), str):
+        tool_use_id = payload["tool_use_id"]
+
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if isinstance(policy, dict):
+                sweep_lane(conn, policy, now)
+
+            if tool_use_id:
+                replay = conn.execute(
+                    """SELECT i.state AS state FROM review_items i
+                       JOIN review_batches b ON b.batch_id = i.batch_id
+                       WHERE b.session_id=? AND i.tool_use_id=?""",
+                    (session_id, tool_use_id),
+                ).fetchone()
+                if replay is not None and replay["state"] in _LAUNCHED_OR_LATER:
+                    return {"allow": True, "replay": True}
+
+            row = conn.execute(
+                """SELECT i.* FROM review_items i
+                   JOIN review_batches b ON b.batch_id = i.batch_id
+                   WHERE i.batch_id=? AND i.item_no=? AND b.session_id=?""",
+                (batch_id, item_no, session_id),
+            ).fetchone()
+            if row is None:
+                return _launch_denied(session_id, "REVIEW_GRANT_MISSING", conn=conn)
+            state = row["state"]
+            uses_left = row["grant_uses_left"]
+            grant_expires = row["grant_expires"]
+            expired = grant_expires is not None and grant_expires <= now
+            live = (
+                state == "GRANTED"
+                and int(uses_left or 0) == 1
+                and not expired
+            )
+            if not live:
+                if state in _LAUNCHED_OR_LATER or (
+                    state == "GRANTED" and (int(uses_left or 0) != 1 or expired)
+                ):
+                    return _launch_denied(session_id, "REVIEW_GRANT_MISSING", conn=conn)
+                if state == "GRANT_EXPIRED":
+                    return _launch_denied(session_id, "REVIEW_GRANT_MISSING", conn=conn)
+                if state == "REJECTED":
+                    return _launch_denied(
+                        session_id,
+                        "REVIEW_SCOPE_MISMATCH",
+                        extra={"batch_id": batch_id, "item_no": item_no},
+                        conn=conn,
+                    )
+                return _launch_denied(session_id, "REVIEW_GRANT_MISSING", conn=conn)
+
+            if (
+                row["repo"] != repo
+                or int(row["pr"]) != pr
+                or row["base_sha"] != base
+                or row["head_sha"] != head
+            ):
+                return _launch_denied(
+                    session_id,
+                    "REVIEW_SCOPE_MISMATCH",
+                    extra={"batch_id": batch_id, "item_no": item_no},
+                    conn=conn,
+                )
+            if row["input_dir"] != inputs or row["input_digest"] != digest:
+                return _launch_denied(
+                    session_id,
+                    "REVIEW_INPUT_CHANGED",
+                    extra={"batch_id": batch_id, "item_no": item_no},
+                    conn=conn,
+                )
+            expected = _item_binding_digest(
+                session_id,
+                reviewer_type,
+                batch_id,
+                item_no,
+                repo,
+                pr,
+                base,
+                head,
+                digest,
+            )
+            if row["binding_digest"] != expected:
+                return _launch_denied(
+                    session_id,
+                    "REVIEW_SCOPE_MISMATCH",
+                    extra={"batch_id": batch_id, "item_no": item_no},
+                    conn=conn,
+                )
+
+            if not isinstance(policy, dict):
+                return _launch_denied(session_id, "REVIEW_LANE_ERROR", conn=conn)
+            limits = effective_lane_limits(policy)
+            max_concurrent = int(limits["max_concurrent_reviewers_per_session"])
+            if active_leases(conn, session_id, now) + 1 > max_concurrent:
+                return _launch_denied(
+                    session_id,
+                    "REVIEW_CONCURRENCY_LIMIT",
+                    extra={"batch_id": batch_id, "item_no": item_no},
+                    conn=conn,
+                )
+            if not consume(conn, (batch_id, item_no), now):
+                return _launch_denied(session_id, "REVIEW_LANE_ERROR", conn=conn)
+            lease = now + int(limits["review_lease_seconds"])
+            conn.execute(
+                """UPDATE review_items
+                   SET state=?, grant_uses_left=?, tool_use_id=?, launched=?, lease_expires=?
+                   WHERE batch_id=? AND item_no=?""",
+                ("LAUNCHED", 0, tool_use_id, now, lease, batch_id, item_no),
+            )
+            extra = {"batch_id": batch_id, "item_no": item_no}
+            _lane_event(
+                conn, "review_grant_consumed", session_id=session_id, extra=extra,
+            )
+            _lane_event(
+                conn, "review_launched", session_id=session_id, extra=extra,
+            )
+            return {"allow": True}
 
 
 def _item_states(conn, batch_id):
