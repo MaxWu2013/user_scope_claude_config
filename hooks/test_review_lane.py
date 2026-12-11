@@ -510,6 +510,11 @@ def test_schema(suite):
             item_cols = [row[1] for row in table_info(conn, "review_items")]
             budget_cols = [row[1] for row in table_info(conn, "review_budget")]
             stop_cols = [row[1] for row in table_info(conn, "review_pending_stop")]
+            stop_pk = [
+                row[1]
+                for row in sorted(table_info(conn, "review_pending_stop"), key=lambda r: r[5])
+                if row[5]
+            ]
 
         suite.check(
             "S1",
@@ -546,6 +551,7 @@ def test_schema(suite):
                 "review_budget_session_state",
                 "review_items_agent_id",
                 "review_items_tool_use_id",
+                "review_pending_stop_session_agent",
             },
             "indexes=%s" % sorted(indexes),
         )
@@ -579,6 +585,101 @@ def test_schema(suite):
             ]
             and stop_cols == ["agent_id", "session_id", "agent_type", "ts", "payload_digest"],
             "budget=%s stop=%s" % (budget_cols, stop_cols),
+        )
+        suite.check(
+            "S1",
+            "review_pending_stop primary key is (session_id, agent_id)",
+            stop_pk == ["session_id", "agent_id"],
+            "pk=%s" % stop_pk,
+        )
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute(
+                    """INSERT INTO review_pending_stop (
+                           agent_id, session_id, agent_type, ts, payload_digest
+                       ) VALUES (?,?,?,?,?)""",
+                    ("agent-dup", "sess-one", "opus-pr-reviewer", 1.0, "d1"),
+                )
+                conn.execute(
+                    """INSERT INTO review_pending_stop (
+                           agent_id, session_id, agent_type, ts, payload_digest
+                       ) VALUES (?,?,?,?,?)""",
+                    ("agent-dup", "sess-two", "opus-pr-reviewer", 2.0, "d2"),
+                )
+                n_dup = conn.execute(
+                    "SELECT COUNT(*) FROM review_pending_stop WHERE agent_id=?",
+                    ("agent-dup",),
+                ).fetchone()[0]
+        suite.check(
+            "S1",
+            "same agent_id can be pending in two sessions",
+            n_dup == 2,
+            "n=%s" % n_dup,
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute("DROP TABLE IF EXISTS review_pending_stop")
+                conn.execute(
+                    """CREATE TABLE review_pending_stop (
+                           agent_id TEXT PRIMARY KEY,
+                           session_id TEXT,
+                           agent_type TEXT,
+                           ts REAL,
+                           payload_digest TEXT
+                       )"""
+                )
+                conn.execute(
+                    """INSERT INTO review_pending_stop (
+                           agent_id, session_id, agent_type, ts, payload_digest
+                       ) VALUES (?,?,?,?,?)""",
+                    ("agent-old", "sess-old", "opus-pr-reviewer", 1.0, "old-digest"),
+                )
+                lane.ensure_lane_schema(conn)
+                migrated_pk = [
+                    row[1]
+                    for row in sorted(
+                        conn.execute("PRAGMA table_info(review_pending_stop)"),
+                        key=lambda r: r[5],
+                    )
+                    if row[5]
+                ]
+                migrated_idx = {
+                    row[1]
+                    for row in conn.execute("PRAGMA index_list(review_pending_stop)")
+                }
+                kept = conn.execute(
+                    "SELECT session_id, payload_digest FROM review_pending_stop WHERE agent_id=?",
+                    ("agent-old",),
+                ).fetchone()
+                conn.execute(
+                    """INSERT INTO review_pending_stop (
+                           agent_id, session_id, agent_type, ts, payload_digest
+                       ) VALUES (?,?,?,?,?)""",
+                    ("agent-old", "sess-new", "opus-pr-reviewer", 2.0, "new-digest"),
+                )
+                after_n = conn.execute(
+                    "SELECT COUNT(*) FROM review_pending_stop WHERE agent_id=?",
+                    ("agent-old",),
+                ).fetchone()[0]
+        suite.check(
+            "S1",
+            "legacy agent_id primary key migrates to (session_id, agent_id)",
+            migrated_pk == ["session_id", "agent_id"]
+            and "review_pending_stop_session_agent" in migrated_idx
+            and kept is not None
+            and kept["session_id"] == "sess-old"
+            and kept["payload_digest"] == "old-digest"
+            and after_n == 2,
+            "pk=%s idx=%s kept=%s n=%s" % (
+                migrated_pk, sorted(migrated_idx),
+                None if kept is None else (kept["session_id"], kept["payload_digest"]),
+                after_n,
+            ),
         )
     finally:
         world.close()
@@ -3980,14 +4081,28 @@ def request_row(request_id):
         return dict(row) if row is not None else None
 
 
-def pending_stop_count(agent_id=None):
+def pending_stop_count(agent_id=None, session_id=None):
     with arb._db() as conn:
+        if session_id and agent_id:
+            return conn.execute(
+                "SELECT COUNT(*) FROM review_pending_stop WHERE session_id=? AND agent_id=?",
+                (session_id, agent_id),
+            ).fetchone()[0]
         if agent_id:
             return conn.execute(
                 "SELECT COUNT(*) FROM review_pending_stop WHERE agent_id=?",
                 (agent_id,),
             ).fetchone()[0]
         return conn.execute("SELECT COUNT(*) FROM review_pending_stop").fetchone()[0]
+
+
+def pending_stop_row(session_id, agent_id):
+    with arb._db() as conn:
+        row = conn.execute(
+            "SELECT * FROM review_pending_stop WHERE session_id=? AND agent_id=?",
+            (session_id, agent_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
 
 def test_post_tracking(suite):
@@ -4397,6 +4512,177 @@ def test_post_tracking(suite):
             "after_post=%s after_stop=%s" % (
                 None if row is None else row["state"],
                 None if row2 is None else row2["state"],
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess_a = "sess-p1-a"
+        sess_b = "sess-p1-b"
+        agent_shared = "a" + "7" * 16
+        items_a = three_items(world, 800)
+        _req_a, batch_a, _res_a = grant_batch(
+            world, sess_a, items_a, scope="review-items:1",
+        )
+        granted_a = item_map(batch_a)
+        k1, r1 = launch_item(project, sess_a, batch_a, granted_a[1], "tu-p1-a")
+        prompt_a = grant_header(batch_a, granted_a[1]) + "\nreview"
+        stop_b = run_post(reviewer_stop_payload(sess_b, agent_shared))
+        posted_a = run_post(post_agent_payload(
+            project, sess_a, prompt_a, "tu-p1-a", agent_id=agent_shared,
+        ))
+        row_a = item_by_tool_use(sess_a, "tu-p1-a")
+        pending_b = pending_stop_row(sess_b, agent_shared)
+        pending_a = pending_stop_row(sess_a, agent_shared)
+        suite.check(
+            "P1",
+            "pending stop from session B is not applied to session A's item",
+            k1 == "allow"
+            and stop_b.returncode == 0
+            and posted_a.returncode == 0
+            and row_a is not None
+            and row_a["state"] == "LAUNCHED"
+            and row_a["agent_id"] == agent_shared
+            and pending_b is not None
+            and pending_b["session_id"] == sess_b
+            and pending_a is None,
+            "k1=%s/%s state=%s pending_b=%s pending_a=%s rc=%s/%s" % (
+                k1, r1,
+                None if row_a is None else row_a["state"],
+                None if pending_b is None else pending_b["session_id"],
+                pending_a,
+                stop_b.returncode, posted_a.returncode,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-p2"
+        items = three_items(world, 820)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        agent_id = "a" + "8" * 16
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-p2")
+        policy_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        policy_data = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy_data["reviewer_agent_type"] = "custom-opus-reviewer"
+        policy_path.write_text(json.dumps(policy_data), encoding="utf-8")
+        posted = run_post(post_agent_payload(
+            project, sess, "plain review no header", "tu-p2",
+            agent_id=agent_id, subagent="custom-opus-reviewer",
+        ))
+        row = item_by_tool_use(sess, "tu-p2")
+        stop = run_post(reviewer_stop_payload(
+            sess, agent_id, agent_type="custom-opus-reviewer",
+        ))
+        row2 = item_by_tool_use(sess, "tu-p2")
+        suite.check(
+            "P2",
+            "cheap post/stop match accepts the policy reviewer_agent_type",
+            k1 == "allow"
+            and posted.returncode == 0
+            and row is not None
+            and row["state"] == "LAUNCHED"
+            and row["agent_id"] == agent_id
+            and stop.returncode == 0
+            and row2 is not None
+            and row2["state"] == "COMPLETED",
+            "k1=%s/%s after_post=%s after_stop=%s rc=%s/%s" % (
+                k1, r1,
+                None if row is None else (row["state"], row["agent_id"]),
+                None if row2 is None else row2["state"],
+                posted.returncode, stop.returncode,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-p3"
+        items = three_items(world, 830)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        agent_id = "a" + "3" * 16
+        prompt = grant_header(batch_id, granted[1]) + "\nreview"
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-p3")
+        stop = run_post(reviewer_stop_payload(sess, agent_id, message="findings: none"))
+        pending_before = pending_stop_count(agent_id, sess)
+        posted = run_post(post_agent_payload(
+            project, sess, prompt, "tu-p3",
+            agent_id=agent_id, status="completed",
+        ))
+        row = item_by_tool_use(sess, "tu-p3")
+        pending_after = pending_stop_count(agent_id, sess)
+        suite.check(
+            "P3",
+            "completed PostToolUse deletes the pending stop for (session, agent_id)",
+            k1 == "allow"
+            and stop.returncode == 0
+            and int(pending_before) == 1
+            and posted.returncode == 0
+            and row is not None
+            and row["state"] == "COMPLETED"
+            and row["outcome"] == "completed"
+            and int(pending_after) == 0,
+            "pending=%s/%s state=%s outcome=%s rc=%s/%s" % (
+                pending_before, pending_after,
+                None if row is None else row["state"],
+                None if row is None else row["outcome"],
+                stop.returncode, posted.returncode,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-p4"
+        items = three_items(world, 840)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        agent_id = "a" + "4" * 16
+        prompt = grant_header(batch_id, granted[1]) + "\nreview"
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-p4")
+        posted = run_post(post_agent_payload(
+            project, sess, prompt, "tu-p4",
+            agent_id=agent_id, resolved_model="",
+        ))
+        row = item_by_tool_use(sess, "tu-p4")
+        alerts = named_events("review_model_alert")
+        suite.check(
+            "P4",
+            "missing resolvedModel is a model_alert and does not cancel",
+            k1 == "allow"
+            and posted.returncode == 0
+            and row is not None
+            and row["state"] == "LAUNCHED"
+            and row["outcome"] == "model_alert"
+            and any(ev == "review_model_alert" and d.get("lane") == "pr-review" for ev, d in alerts),
+            "k1=%s/%s row=%s alerts=%s rc=%s" % (
+                k1, r1, row, alerts, posted.returncode,
             ),
         )
     finally:

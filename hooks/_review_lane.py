@@ -129,16 +129,19 @@ CREATE TABLE IF NOT EXISTS review_budget (
     updated REAL
 );
 CREATE TABLE IF NOT EXISTS review_pending_stop (
-    agent_id TEXT PRIMARY KEY,
-    session_id TEXT,
+    agent_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
     agent_type TEXT,
     ts REAL,
-    payload_digest TEXT
+    payload_digest TEXT,
+    PRIMARY KEY (session_id, agent_id)
 );
 CREATE INDEX IF NOT EXISTS review_budget_utc_day_state ON review_budget(utc_day, state);
 CREATE INDEX IF NOT EXISTS review_budget_session_state ON review_budget(session_id, state);
 CREATE INDEX IF NOT EXISTS review_items_agent_id ON review_items(agent_id);
 CREATE INDEX IF NOT EXISTS review_items_tool_use_id ON review_items(tool_use_id);
+CREATE UNIQUE INDEX IF NOT EXISTS review_pending_stop_session_agent
+    ON review_pending_stop(session_id, agent_id);
 """
 
 
@@ -286,6 +289,52 @@ def ensure_lane_schema(conn):
         conn.execute("ALTER TABLE review_items ADD COLUMN grant_uses_left INTEGER")
     if "binding_digest" not in items:
         conn.execute("ALTER TABLE review_items ADD COLUMN binding_digest TEXT")
+    _ensure_pending_stop_session_scope(conn)
+
+
+def _ensure_pending_stop_session_scope(conn):
+    """Key pending stops by (session_id, agent_id). Additive, PRAGMA-guarded.
+
+    Older tables used PRIMARY KEY (agent_id). SQLite cannot ALTER a primary
+    key, so those rows are copied into a composite-key table. A unique index
+    on (session_id, agent_id) is created when PRAGMA index_list does not
+    already list it.
+    """
+    info = list(conn.execute("PRAGMA table_info(review_pending_stop)"))
+    if not info:
+        return
+    pk_cols = [row[1] for row in sorted(info, key=lambda r: r[5]) if row[5]]
+    index_names = {row[1] for row in conn.execute("PRAGMA index_list(review_pending_stop)")}
+    if pk_cols != ["session_id", "agent_id"]:
+        conn.execute("DROP TABLE IF EXISTS review_pending_stop_new")
+        conn.execute(
+            """CREATE TABLE review_pending_stop_new (
+                   agent_id TEXT NOT NULL,
+                   session_id TEXT NOT NULL,
+                   agent_type TEXT,
+                   ts REAL,
+                   payload_digest TEXT,
+                   PRIMARY KEY (session_id, agent_id)
+               )"""
+        )
+        conn.execute(
+            """INSERT OR IGNORE INTO review_pending_stop_new (
+                   agent_id, session_id, agent_type, ts, payload_digest
+               )
+               SELECT agent_id, IFNULL(session_id, ''), agent_type, ts, payload_digest
+               FROM review_pending_stop
+               WHERE IFNULL(agent_id, '') != ''"""
+        )
+        conn.execute("DROP TABLE review_pending_stop")
+        conn.execute("ALTER TABLE review_pending_stop_new RENAME TO review_pending_stop")
+        index_names = {
+            row[1] for row in conn.execute("PRAGMA index_list(review_pending_stop)")
+        }
+    if "review_pending_stop_session_agent" not in index_names:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS review_pending_stop_session_agent "
+            "ON review_pending_stop(session_id, agent_id)"
+        )
 
 
 def utc_day(ts):
@@ -1810,6 +1859,39 @@ def gate_launch(payload, tool_input, now):
 
 
 _DEFAULT_REVIEWER = "opus-pr-reviewer"
+_lane_reviewer_cache = None
+
+
+def _cached_lane_reviewer_type():
+    """Cheap per-process reviewer_agent_type from the tiny lane policy JSON.
+
+    Same cache as opus-arbitration-gate._cached_lane_reviewer_type (K2):
+    (path, mtime, size) → name, falling back to the hard-coded default.
+    This is not load_lane_policy. The gate keeps its own copy so maybe_lane
+    does not import this module.
+    """
+    global _lane_reviewer_cache
+    default = _DEFAULT_REVIEWER
+    try:
+        path = lane_policy_path()
+        info = os.lstat(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return default
+        key = (path, info.st_mtime, info.st_size)
+        cached = _lane_reviewer_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        name = default
+        if isinstance(data, dict):
+            raw = data.get("reviewer_agent_type")
+            if isinstance(raw, str) and raw.strip():
+                name = raw.strip()
+        _lane_reviewer_cache = (key, name)
+        return name
+    except Exception:
+        return default
 
 
 def _payload_session(payload):
@@ -1832,11 +1914,23 @@ def _payload_response(payload):
     return {}
 
 
+def _cheap_reviewer_identity(name):
+    """True when name is the default reviewer or the policy's cached type."""
+    if not isinstance(name, str):
+        return False
+    name = name.strip()
+    if not name:
+        return False
+    if name == _DEFAULT_REVIEWER:
+        return True
+    return name == _cached_lane_reviewer_type()
+
+
 def _cheap_reviewer_post(payload):
     """True for a reviewer PostToolUse/Failure without loading policy or the DB."""
     tool_input = _payload_tool_input(payload)
     subagent = tool_input.get("subagent_type")
-    if isinstance(subagent, str) and subagent.strip() == _DEFAULT_REVIEWER:
+    if _cheap_reviewer_identity(subagent):
         return True
     prompt = tool_input.get("prompt")
     if not isinstance(prompt, str) or prompt == "":
@@ -1849,8 +1943,7 @@ def _cheap_reviewer_stop(payload):
     """True for a reviewer SubagentStop without loading policy or the DB."""
     if not isinstance(payload, dict):
         return False
-    agent_type = payload.get("agent_type")
-    return isinstance(agent_type, str) and agent_type.strip() == _DEFAULT_REVIEWER
+    return _cheap_reviewer_identity(payload.get("agent_type"))
 
 
 def _log_review_post_error(payload):
@@ -1894,7 +1987,10 @@ def _response_str(response, key):
 
 
 def _maybe_model_alert(conn, row, resolved_model, session_id, policy):
-    """Record a model mismatch. Does not cancel the run (R19)."""
+    """Record a model mismatch. Does not cancel the run (R19).
+
+    A missing resolvedModel stays a model_alert. That is fail-safe auditing.
+    """
     models = None
     if isinstance(policy, dict):
         models = policy.get("accepted_opus_models")
@@ -1970,17 +2066,31 @@ def _stop_payload_digest(payload):
     return hashlib.sha256(arb._canonical_json(body).encode("utf-8")).hexdigest()
 
 
+def _delete_pending_stop(conn, session_id, agent_id):
+    if not session_id or not agent_id:
+        return
+    conn.execute(
+        "DELETE FROM review_pending_stop WHERE session_id=? AND agent_id=?",
+        (session_id, agent_id),
+    )
+
+
 def _apply_pending_stop(conn, row, session_id, now, policy):
     agent_id = row["agent_id"]
     if not agent_id:
         return False
+    item_session = _batch_session(conn, row["batch_id"])
+    if not item_session:
+        item_session = session_id
     pending = conn.execute(
-        "SELECT * FROM review_pending_stop WHERE agent_id=?",
-        (agent_id,),
+        "SELECT * FROM review_pending_stop WHERE session_id=? AND agent_id=?",
+        (item_session, agent_id),
     ).fetchone()
     if pending is None:
         return False
-    conn.execute("DELETE FROM review_pending_stop WHERE agent_id=?", (agent_id,))
+    if pending["session_id"] != item_session:
+        return False
+    _delete_pending_stop(conn, item_session, agent_id)
     extra = {
         "agent_id": agent_id,
         "pending_stop": True,
@@ -2061,10 +2171,12 @@ def _post_agent_event(payload, now):
                 if row["state"] != "LAUNCHED":
                     return
                 outcome = row["outcome"] if row["outcome"] == "model_alert" else "completed"
-                _finish_launched(
+                finished = _finish_launched(
                     conn, row, "COMPLETED", now, outcome, "review_completed", session_id,
                     extra={"agent_id": agent_id or "", "status": "completed"},
                 )
+                if finished:
+                    _delete_pending_stop(conn, session_id, agent_id)
                 sweep_lane(conn, policy, now)
                 return
             shown = status if isinstance(status, str) and status else "unknown"
