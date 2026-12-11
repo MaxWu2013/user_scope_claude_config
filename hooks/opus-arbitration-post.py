@@ -9,6 +9,7 @@ post_hook_error when it can, prints nothing, and exits 0.
 import json
 import os
 import sys
+import time
 
 sys.dont_write_bytecode = True
 
@@ -377,7 +378,33 @@ def _agent_other(payload, event_name):
     return _emit(event_name, _candidate_text(checked, payload))
 
 
+def _lane_post(payload):
+    """Review-lane tracking first. Never raises; never suppresses later post logic."""
+    try:
+        event = payload.get("hook_event_name") if isinstance(payload, dict) else None
+        tool = payload.get("tool_name") if isinstance(payload, dict) else None
+        if isinstance(tool, str):
+            tool = tool.strip()
+        if event == "SubagentStop":
+            import _review_lane as review_lane
+            review_lane.subagent_stop(payload, time.time())
+        elif event in ("PostToolUse", "PostToolUseFailure") and tool == "Agent":
+            import _review_lane as review_lane
+            review_lane.post_agent_event(payload, time.time())
+    except Exception:
+        try:
+            session_id = _session(payload) if isinstance(payload, dict) else ""
+            arb.record_event(
+                "review_post_error",
+                session_id=session_id,
+                extra={"lane": "pr-review"},
+            )
+        except Exception:
+            pass
+
+
 def _handle(payload):
+    _lane_post(payload)
     if payload.get("hook_event_name") == "SubagentStop":
         # Ordinary stops skip ingest: no policy load, no ledger.
         if payload.get("agent_type") != "opus-judge":

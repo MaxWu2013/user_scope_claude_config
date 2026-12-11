@@ -1323,9 +1323,13 @@ def _review_batch_denied_text(batch_id, reason):
 
 
 def _stop_denied_result(conn, request, fields, reason, batch_id):
-    """ESCALATE with no grant: JUDGE_RUNNING → JUDGED_STOP, like global quota."""
+    """ESCALATE with no grant: JUDGE_RUNNING → JUDGED_STOP, like global quota.
+
+    requests.decision is always "STOP". The lane reason stays on the event and
+    in the result's reason field (H1).
+    """
     request_id = request["request_id"]
-    arb._transition(conn, request_id, "JUDGED_STOP", decision=reason)
+    arb._transition(conn, request_id, "JUDGED_STOP", decision="STOP")
     arb._event(
         conn,
         "judge_decided",
@@ -1785,6 +1789,348 @@ def gate_launch(payload, tool_input, now):
                 conn, "review_launched", session_id=session_id, extra=extra,
             )
             return {"allow": True}
+
+
+_DEFAULT_REVIEWER = "opus-pr-reviewer"
+
+
+def _payload_session(payload):
+    if isinstance(payload, dict) and isinstance(payload.get("session_id"), str):
+        return payload["session_id"]
+    return ""
+
+
+def _payload_tool_input(payload):
+    tool_input = payload.get("tool_input") if isinstance(payload, dict) else None
+    if isinstance(tool_input, dict):
+        return tool_input
+    return {}
+
+
+def _payload_response(payload):
+    response = payload.get("tool_response") if isinstance(payload, dict) else None
+    if isinstance(response, dict):
+        return response
+    return {}
+
+
+def _cheap_reviewer_post(payload):
+    """True for a reviewer PostToolUse/Failure without loading policy or the DB."""
+    tool_input = _payload_tool_input(payload)
+    subagent = tool_input.get("subagent_type")
+    if isinstance(subagent, str) and subagent.strip() == _DEFAULT_REVIEWER:
+        return True
+    prompt = tool_input.get("prompt")
+    if not isinstance(prompt, str) or prompt == "":
+        return False
+    first = prompt.splitlines()[0] if prompt else ""
+    return first.startswith("REVIEW-GRANT ")
+
+
+def _cheap_reviewer_stop(payload):
+    """True for a reviewer SubagentStop without loading policy or the DB."""
+    if not isinstance(payload, dict):
+        return False
+    agent_type = payload.get("agent_type")
+    return isinstance(agent_type, str) and agent_type.strip() == _DEFAULT_REVIEWER
+
+
+def _log_review_post_error(payload):
+    try:
+        arb.record_event(
+            "review_post_error",
+            session_id=_payload_session(payload),
+            extra={"lane": LANE},
+        )
+    except Exception:
+        pass
+
+
+def _item_by_tool_use(conn, session_id, tool_use_id):
+    if not session_id or not tool_use_id:
+        return None
+    return conn.execute(
+        """SELECT i.* FROM review_items i
+           JOIN review_batches b ON b.batch_id = i.batch_id
+           WHERE b.session_id=? AND i.tool_use_id=?""",
+        (session_id, tool_use_id),
+    ).fetchone()
+
+
+def _item_by_agent(conn, session_id, agent_id):
+    if not session_id or not agent_id:
+        return None
+    return conn.execute(
+        """SELECT i.* FROM review_items i
+           JOIN review_batches b ON b.batch_id = i.batch_id
+           WHERE b.session_id=? AND i.agent_id=?""",
+        (session_id, agent_id),
+    ).fetchone()
+
+
+def _response_str(response, key):
+    value = response.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
+
+
+def _maybe_model_alert(conn, row, resolved_model, session_id, policy):
+    """Record a model mismatch. Does not cancel the run (R19)."""
+    models = None
+    if isinstance(policy, dict):
+        models = policy.get("accepted_opus_models")
+    if not isinstance(models, list) or not models:
+        return
+    if isinstance(resolved_model, str) and resolved_model in models:
+        return
+    if row["outcome"] == "model_alert":
+        return
+    conn.execute(
+        "UPDATE review_items SET outcome=? WHERE batch_id=? AND item_no=?",
+        ("model_alert", row["batch_id"], row["item_no"]),
+    )
+    _lane_event(
+        conn,
+        "review_model_alert",
+        session_id=session_id,
+        extra={
+            "batch_id": row["batch_id"],
+            "item_no": row["item_no"],
+            "resolved_model": resolved_model if isinstance(resolved_model, str) else "",
+        },
+    )
+
+
+def _finish_launched(conn, row, state, now, outcome, event, session_id, extra=None):
+    """LAUNCHED → terminal. Returns False when the row was no longer LAUNCHED."""
+    if row["state"] != "LAUNCHED":
+        return False
+    conn.execute(
+        """UPDATE review_items
+           SET state=?, finished=?, outcome=?
+           WHERE batch_id=? AND item_no=? AND state='LAUNCHED'""",
+        (state, now, outcome, row["batch_id"], row["item_no"]),
+    )
+    payload = {"batch_id": row["batch_id"], "item_no": row["item_no"]}
+    if extra:
+        payload.update(extra)
+    _lane_event(conn, event, session_id=session_id, extra=payload)
+    return True
+
+
+def _stop_outcome(payload):
+    message = payload.get("last_assistant_message") if isinstance(payload, dict) else ""
+    if not isinstance(message, str):
+        message = ""
+    path = payload.get("agent_transcript_path") if isinstance(payload, dict) else ""
+    if not isinstance(path, str):
+        path = ""
+    return json.dumps(
+        {
+            "agent_transcript_path": _clip_text(path, 200),
+            "last_assistant_message": _clip_text(message, 200),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def _stop_payload_digest(payload):
+    body = {
+        "agent_id": payload.get("agent_id") if isinstance(payload.get("agent_id"), str) else "",
+        "agent_type": payload.get("agent_type") if isinstance(payload.get("agent_type"), str) else "",
+        "agent_transcript_path": (
+            payload.get("agent_transcript_path")
+            if isinstance(payload.get("agent_transcript_path"), str)
+            else ""
+        ),
+        "last_assistant_message": _clip_text(payload.get("last_assistant_message"), 200),
+        "session_id": payload.get("session_id") if isinstance(payload.get("session_id"), str) else "",
+    }
+    return hashlib.sha256(arb._canonical_json(body).encode("utf-8")).hexdigest()
+
+
+def _apply_pending_stop(conn, row, session_id, now, policy):
+    agent_id = row["agent_id"]
+    if not agent_id:
+        return False
+    pending = conn.execute(
+        "SELECT * FROM review_pending_stop WHERE agent_id=?",
+        (agent_id,),
+    ).fetchone()
+    if pending is None:
+        return False
+    conn.execute("DELETE FROM review_pending_stop WHERE agent_id=?", (agent_id,))
+    extra = {
+        "agent_id": agent_id,
+        "pending_stop": True,
+        "payload_digest": pending["payload_digest"],
+    }
+    finished = _finish_launched(
+        conn, row, "COMPLETED", now, "pending_stop", "review_completed", session_id, extra,
+    )
+    if finished:
+        sweep_lane(conn, policy, now)
+    return finished
+
+
+def post_agent_event(payload, now=None):
+    """Track a reviewer PostToolUse or PostToolUseFailure. Never raises."""
+    try:
+        _post_agent_event(payload, time.time() if now is None else now)
+    except Exception:
+        _log_review_post_error(payload)
+
+
+def _post_agent_event(payload, now):
+    if not isinstance(payload, dict) or not _cheap_reviewer_post(payload):
+        return
+    policy = load_lane_policy()
+    event = payload.get("hook_event_name")
+    session_id = _payload_session(payload)
+    tool_use_id = payload.get("tool_use_id")
+    if not isinstance(tool_use_id, str) or not tool_use_id:
+        return
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if isinstance(policy, dict):
+                sweep_lane(conn, policy, now)
+            row = _item_by_tool_use(conn, session_id, tool_use_id)
+            if row is None:
+                return
+            if event == "PostToolUseFailure":
+                _finish_launched(
+                    conn, row, "FAILED", now, "failed", "review_failed", session_id,
+                    extra={"tool_use_id": tool_use_id},
+                )
+                sweep_lane(conn, policy, now)
+                return
+            if event != "PostToolUse":
+                return
+            response = _payload_response(payload)
+            status = response.get("status")
+            incoming_agent = _response_str(response, "agentId")
+            incoming_model = _response_str(response, "resolvedModel")
+            agent_id = row["agent_id"] or incoming_agent or None
+            resolved_model = row["resolved_model"] or incoming_model or None
+            if agent_id != row["agent_id"] or resolved_model != row["resolved_model"]:
+                conn.execute(
+                    """UPDATE review_items
+                       SET agent_id=?, resolved_model=?
+                       WHERE batch_id=? AND item_no=?""",
+                    (agent_id, resolved_model, row["batch_id"], row["item_no"]),
+                )
+                row = _item_by_tool_use(conn, session_id, tool_use_id)
+                if row is None:
+                    return
+            if status == "async_launched":
+                if row["state"] == "LAUNCHED":
+                    _maybe_model_alert(conn, row, resolved_model, session_id, policy)
+                    row = _item_by_tool_use(conn, session_id, tool_use_id)
+                    if row is None:
+                        return
+                    _apply_pending_stop(conn, row, session_id, now, policy)
+                return
+            if status == "completed":
+                _maybe_model_alert(conn, row, resolved_model, session_id, policy)
+                row = _item_by_tool_use(conn, session_id, tool_use_id)
+                if row is None:
+                    return
+                if row["state"] != "LAUNCHED":
+                    return
+                outcome = row["outcome"] if row["outcome"] == "model_alert" else "completed"
+                _finish_launched(
+                    conn, row, "COMPLETED", now, outcome, "review_completed", session_id,
+                    extra={"agent_id": agent_id or "", "status": "completed"},
+                )
+                sweep_lane(conn, policy, now)
+                return
+            shown = status if isinstance(status, str) and status else "unknown"
+            if row["state"] == "LAUNCHED" and row["outcome"] != "model_alert":
+                conn.execute(
+                    "UPDATE review_items SET outcome=? WHERE batch_id=? AND item_no=?",
+                    (_clip_text(shown, 200), row["batch_id"], row["item_no"]),
+                )
+
+
+def subagent_stop(payload, now=None):
+    """Track a reviewer SubagentStop. Never raises."""
+    try:
+        _subagent_stop(payload, time.time() if now is None else now)
+    except Exception:
+        _log_review_post_error(payload)
+
+
+def _subagent_stop(payload, now):
+    if not isinstance(payload, dict) or not _cheap_reviewer_stop(payload):
+        return
+    policy = load_lane_policy()
+    session_id = _payload_session(payload)
+    agent_id = payload.get("agent_id")
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        return
+    agent_id = agent_id.strip()
+    agent_type = payload.get("agent_type")
+    if not isinstance(agent_type, str):
+        agent_type = ""
+    else:
+        agent_type = agent_type.strip()
+    with arb._db() as conn:
+        with arb._Tx(conn):
+            arb._sweep(conn, now)
+            ensure_lane_schema(conn)
+            if isinstance(policy, dict):
+                sweep_lane(conn, policy, now)
+            row = _item_by_agent(conn, session_id, agent_id)
+            if row is None:
+                digest = _stop_payload_digest(payload)
+                conn.execute(
+                    """INSERT OR REPLACE INTO review_pending_stop (
+                           agent_id, session_id, agent_type, ts, payload_digest
+                       ) VALUES (?,?,?,?,?)""",
+                    (agent_id, session_id, agent_type, now, digest),
+                )
+                _lane_event(
+                    conn,
+                    "review_pending_stop",
+                    session_id=session_id,
+                    extra={"agent_id": agent_id, "agent_type": agent_type},
+                )
+                return
+            if row["state"] == "LEASE_EXPIRED":
+                _lane_event(
+                    conn,
+                    "review_completed_late",
+                    session_id=session_id,
+                    extra={
+                        "agent_id": agent_id,
+                        "batch_id": row["batch_id"],
+                        "item_no": row["item_no"],
+                    },
+                )
+                return
+            if row["state"] != "LAUNCHED":
+                return
+            extra = {
+                "agent_id": agent_id,
+                "agent_transcript_path": (
+                    payload.get("agent_transcript_path")
+                    if isinstance(payload.get("agent_transcript_path"), str)
+                    else ""
+                ),
+                "last_assistant_message": _clip_text(
+                    payload.get("last_assistant_message"), 200,
+                ),
+            }
+            _finish_launched(
+                conn, row, "COMPLETED", now, _stop_outcome(payload),
+                "review_completed", session_id, extra,
+            )
+            sweep_lane(conn, policy, now)
 
 
 def _item_states(conn, batch_id):

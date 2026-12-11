@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -31,6 +32,7 @@ import _review_lane as lane
 POLICY = ROOT / "data" / "opus-arbitration-policy.json"
 LANE_POLICY = ROOT / "data" / "opus-pr-review-policy.json"
 GATE = ROOT / "opus-arbitration-gate.py"
+POST = ROOT / "opus-arbitration-post.py"
 GLOBAL_POLICY_SHA = "4aece413f9b41b3e89bf94a643422c48b4514dd3ea8a46c8b82b53bcd6514c74"
 ENV_KEYS = (
     "CLAUDE_ROUTING",
@@ -2696,10 +2698,13 @@ def test_batch_decision_ingest(suite):
         granted = [row for row in item_rows if row["state"] == "GRANTED"]
         quota = [row for row in item_rows if row["outcome"] == "quota"]
         req_state = None
+        req_decision = None
         with arb._db() as conn:
-            req_state = conn.execute(
-                "SELECT state FROM requests WHERE request_id=?", (req_id,)
-            ).fetchone()["state"]
+            req_row = conn.execute(
+                "SELECT state, decision FROM requests WHERE request_id=?", (req_id,)
+            ).fetchone()
+            req_state = req_row["state"]
+            req_decision = req_row["decision"]
         suite.check(
             "R14",
             "daily budget 1 across two sessions rejects the rest as quota",
@@ -2726,6 +2731,12 @@ def test_batch_decision_ingest(suite):
             "all-quota request is JUDGED_STOP and not in requests_open",
             req_state == "JUDGED_STOP" and req_id not in open_request_ids(),
             "req=%s open=%s" % (req_state, req_id in open_request_ids()),
+        )
+        suite.check(
+            "H1",
+            "requests.decision is STOP for review_quota",
+            req_decision == "STOP",
+            "decision=%s" % req_decision,
         )
 
         reset_enabled_lane(world)
@@ -2775,10 +2786,13 @@ def test_batch_decision_ingest(suite):
         ))
         batch, item_rows, budget, grants, _events = batch_snapshot(b_id)
         req_state = None
+        req_decision = None
         with arb._db() as conn:
-            req_state = conn.execute(
-                "SELECT state FROM requests WHERE request_id=?", (req_id,)
-            ).fetchone()["state"]
+            req_row = conn.execute(
+                "SELECT state, decision FROM requests WHERE request_id=?", (req_id,)
+            ).fetchone()
+            req_state = req_row["state"]
+            req_decision = req_row["decision"]
             after_budget = conn.execute("SELECT COUNT(*) FROM review_budget").fetchone()[0]
         suite.check(
             "OFF",
@@ -2802,6 +2816,12 @@ def test_batch_decision_ingest(suite):
                 after_budget,
                 req_id in open_request_ids(),
             ),
+        )
+        suite.check(
+            "H1",
+            "requests.decision is STOP for review_lane_off",
+            req_decision == "STOP",
+            "decision=%s" % req_decision,
         )
 
         enable_lane(world)
@@ -3674,6 +3694,556 @@ def test_gate_launch(suite):
         world.close()
 
 
+def run_post(payload, extra=None):
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if extra:
+        env.update(extra)
+    return subprocess.run(
+        [sys.executable, str(POST)],
+        input=json.dumps(payload),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=30,
+        check=False,
+    )
+
+
+def post_agent_payload(
+    project,
+    session_id,
+    prompt,
+    tool_use_id,
+    status="async_launched",
+    agent_id="a" + "1" * 16,
+    resolved_model="claude-opus-5-5",
+    subagent=REVIEWER_NAME,
+    event="PostToolUse",
+    extra_response=None,
+):
+    tool_input = {
+        "description": "Opus review",
+        "prompt": prompt,
+        "subagent_type": subagent,
+    }
+    response = {
+        "agentId": agent_id,
+        "canContinueAgent": True,
+        "isAsync": status == "async_launched",
+        "outputFile": "/tmp/review-out.jsonl",
+        "prompt": prompt,
+        "resolvedModel": resolved_model,
+        "status": status,
+    }
+    if extra_response:
+        response.update(extra_response)
+    return {
+        "cwd": str(project),
+        "hook_event_name": event,
+        "session_id": session_id,
+        "tool_input": tool_input,
+        "tool_name": "Agent",
+        "tool_response": response,
+        "tool_use_id": tool_use_id,
+    }
+
+
+def post_failure_payload(project, session_id, prompt, tool_use_id, subagent=REVIEWER_NAME):
+    data = post_agent_payload(
+        project, session_id, prompt, tool_use_id, subagent=subagent, event="PostToolUseFailure",
+    )
+    data["tool_response"] = {"error": "launch failed"}
+    return data
+
+
+def reviewer_stop_payload(
+    session_id,
+    agent_id,
+    agent_type=REVIEWER_NAME,
+    message="severity: none\nverdict: approve",
+    transcript="/tmp/agent-transcript.jsonl",
+):
+    return {
+        "agent_id": agent_id,
+        "agent_transcript_path": transcript,
+        "agent_type": agent_type,
+        "background_tasks": [],
+        "hook_event_name": "SubagentStop",
+        "last_assistant_message": message,
+        "session_id": session_id,
+    }
+
+
+def item_by_tool_use(session_id, tool_use_id):
+    with arb._db() as conn:
+        row = conn.execute(
+            """SELECT i.* FROM review_items i
+               JOIN review_batches b ON b.batch_id = i.batch_id
+               WHERE b.session_id=? AND i.tool_use_id=?""",
+            (session_id, tool_use_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+
+def named_events(*names):
+    with arb._db() as conn:
+        rows = list(conn.execute(
+            "SELECT event, detail_json FROM events WHERE event IN (%s) ORDER BY id"
+            % ",".join("?" * len(names)),
+            names,
+        ))
+    out = []
+    for row in rows:
+        try:
+            detail = json.loads(row["detail_json"] or "{}")
+        except json.JSONDecodeError:
+            detail = {}
+        out.append((row["event"], detail))
+    return out
+
+
+def events_have_prompt(details, prompt):
+    blob = json.dumps(details, ensure_ascii=False)
+    if "REVIEW-GRANT" in blob:
+        return True
+    if isinstance(prompt, str) and prompt and prompt in blob:
+        return True
+    return False
+
+
+def request_row(request_id):
+    with arb._db() as conn:
+        row = conn.execute(
+            "SELECT state, decision FROM requests WHERE request_id=?",
+            (request_id,),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+
+def pending_stop_count(agent_id=None):
+    with arb._db() as conn:
+        if agent_id:
+            return conn.execute(
+                "SELECT COUNT(*) FROM review_pending_stop WHERE agent_id=?",
+                (agent_id,),
+            ).fetchone()[0]
+        return conn.execute("SELECT COUNT(*) FROM review_pending_stop").fetchone()[0]
+
+
+def test_post_tracking(suite):
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        accepted = "claude-opus-5-5"
+        agent_r25 = "a" + "c" * 16
+        sess = "sess-r25"
+        items = three_items(world, 600)
+        req_id, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1,2,3",
+        )
+        granted = item_map(batch_id)
+        prompt1 = grant_header(batch_id, granted[1]) + "\nreview this PR"
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-r25")
+        proc = run_post(post_agent_payload(
+            project, sess, prompt1, "tu-r25",
+            agent_id=agent_r25, resolved_model=accepted,
+        ))
+        row = item_by_tool_use(sess, "tu-r25")
+        leases = None
+        with arb._db() as conn:
+            leases = lane.active_leases(conn, sess, time.time())
+        suite.check(
+            "R25",
+            "async_launched without run_in_background stores agentId and resolved_model; lease held",
+            k1 == "allow"
+            and proc.returncode == 0
+            and row is not None
+            and row["state"] == "LAUNCHED"
+            and row["agent_id"] == agent_r25
+            and row["resolved_model"] == accepted
+            and int(leases or 0) >= 1
+            and not events_have_prompt(named_events("review_model_alert", "review_completed"), prompt1),
+            "kind=%s row=%s leases=%s rc=%s" % (k1, row, leases, proc.returncode),
+        )
+
+        replay = run_post(post_agent_payload(
+            project, sess, prompt1, "tu-r25",
+            agent_id=agent_r25, resolved_model=accepted,
+        ))
+        row_replay = item_by_tool_use(sess, "tu-r25")
+        alert_n = len(named_events("review_model_alert"))
+        suite.check(
+            "R21",
+            "replayed PostToolUse is idempotent",
+            replay.returncode == 0
+            and row_replay is not None
+            and row_replay["state"] == "LAUNCHED"
+            and row_replay["agent_id"] == agent_r25
+            and row_replay["resolved_model"] == accepted
+            and row_replay["lease_expires"] == row["lease_expires"]
+            and alert_n == 0,
+            "state=%s agent=%s model=%s alerts=%s" % (
+                None if row_replay is None else row_replay["state"],
+                None if row_replay is None else row_replay["agent_id"],
+                None if row_replay is None else row_replay["resolved_model"],
+                alert_n,
+            ),
+        )
+
+        agent_r19 = "a" + "d" * 16
+        prompt2 = grant_header(batch_id, granted[2]) + "\nreview this PR"
+        k2, r2 = launch_item(project, sess, batch_id, granted[2], "tu-r19")
+        proc19 = run_post(post_agent_payload(
+            project, sess, prompt2, "tu-r19",
+            agent_id=agent_r19, resolved_model="claude-sonnet-5-5",
+        ))
+        row19 = item_by_tool_use(sess, "tu-r19")
+        alerts = named_events("review_model_alert")
+        suite.check(
+            "R19",
+            "resolvedModel claude-sonnet-5-5 records model_alert and does not cancel",
+            k2 == "allow"
+            and proc19.returncode == 0
+            and row19 is not None
+            and row19["state"] == "LAUNCHED"
+            and row19["outcome"] == "model_alert"
+            and row19["resolved_model"] == "claude-sonnet-5-5"
+            and any(ev == "review_model_alert" and d.get("lane") == "pr-review" for ev, d in alerts)
+            and not events_have_prompt(alerts, prompt2),
+            "row=%s alerts=%s rc=%s" % (row19, alerts, proc19.returncode),
+        )
+        replay19 = run_post(post_agent_payload(
+            project, sess, prompt2, "tu-r19",
+            agent_id=agent_r19, resolved_model="claude-sonnet-5-5",
+        ))
+        suite.check(
+            "R21",
+            "replayed model_alert PostToolUse does not duplicate the event",
+            replay19.returncode == 0
+            and len(named_events("review_model_alert")) == 1
+            and item_by_tool_use(sess, "tu-r19")["state"] == "LAUNCHED",
+            "alerts=%s" % len(named_events("review_model_alert")),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        set_lane_limits(
+            world,
+            max_concurrent_reviewers_per_session=2,
+            max_items_per_batch=4,
+            max_batches_per_session=4,
+            max_batch_judgments_per_session=4,
+            max_reviews_per_session=8,
+            max_reviews_per_day=20,
+        )
+        sess = "sess-r22"
+        items_a = three_items(world, 610)
+        items_b = three_items(world, 620)
+        req_a, batch_a, _res_a = grant_batch(
+            world, sess, items_a, scope="review-items:1,2",
+        )
+        req_b, batch_b, _res_b = grant_batch(
+            world, sess, items_b, scope="review-items:1",
+        )
+        granted_a = item_map(batch_a)
+        granted_b = item_map(batch_b)
+        agent_a1 = "a" + "e" * 16
+        agent_a2 = "a" + "f" * 16
+        k1, _r1 = launch_item(project, sess, batch_a, granted_a[1], "tu-r22-a1")
+        k2, _r2 = launch_item(project, sess, batch_a, granted_a[2], "tu-r22-a2")
+        prompt_a1 = grant_header(batch_a, granted_a[1]) + "\nreview"
+        prompt_a2 = grant_header(batch_a, granted_a[2]) + "\nreview"
+        run_post(post_agent_payload(
+            project, sess, prompt_a1, "tu-r22-a1", agent_id=agent_a1,
+        ))
+        run_post(post_agent_payload(
+            project, sess, prompt_a2, "tu-r22-a2", agent_id=agent_a2,
+        ))
+        k3, r3 = launch_item(project, sess, batch_b, granted_b[1], "tu-r22-b1")
+        stop = run_post(reviewer_stop_payload(sess, agent_a1))
+        k4, r4 = launch_item(project, sess, batch_b, granted_b[1], "tu-r22-b1")
+        row_a1 = item_by_tool_use(sess, "tu-r22-a1")
+        completed = named_events("review_completed")
+        suite.check(
+            "R22",
+            "SubagentStop releases the lease so a second-batch launch is allowed",
+            k1 == "allow"
+            and k2 == "allow"
+            and k3 == "deny"
+            and r3.startswith("REVIEW_CONCURRENCY_LIMIT")
+            and stop.returncode == 0
+            and k4 == "allow"
+            and row_a1 is not None
+            and row_a1["state"] == "COMPLETED"
+            and any(ev == "review_completed" and d.get("lane") == "pr-review" for ev, d in completed)
+            and not events_have_prompt(completed, prompt_a1),
+            "k1=%s k2=%s k3=%s/%s k4=%s/%s state=%s rc=%s" % (
+                k1, k2, k3, r3, k4, r4,
+                None if row_a1 is None else row_a1["state"],
+                stop.returncode,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        set_lane_limits(
+            world,
+            max_concurrent_reviewers_per_session=1,
+            max_items_per_batch=4,
+            max_batches_per_session=2,
+            max_batch_judgments_per_session=2,
+            max_reviews_per_session=4,
+            max_reviews_per_day=12,
+        )
+        sess = "sess-r23"
+        items = three_items(world, 630)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1,2",
+        )
+        granted = item_map(batch_id)
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-r23-1")
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute(
+                    "UPDATE review_items SET lease_expires=? WHERE tool_use_id=?",
+                    (time.time() - 1, "tu-r23-1"),
+                )
+        k2, r2 = launch_item(project, sess, batch_id, granted[2], "tu-r23-2")
+        row1 = item_by_tool_use(sess, "tu-r23-1")
+        suite.check(
+            "R23",
+            "lease expiry frees the slot with no SubagentStop",
+            k1 == "allow"
+            and k2 == "allow"
+            and row1 is not None
+            and row1["state"] == "LEASE_EXPIRED"
+            and named_events("review_completed") == [],
+            "k1=%s k2=%s/%s state=%s" % (k1, k2, r2, None if row1 is None else row1["state"]),
+        )
+        agent_late = "a" + "9" * 16
+        prompt1 = grant_header(batch_id, granted[1]) + "\nreview"
+        run_post(post_agent_payload(
+            project, sess, prompt1, "tu-r23-1", agent_id=agent_late,
+        ))
+        late = run_post(reviewer_stop_payload(sess, agent_late))
+        row1 = item_by_tool_use(sess, "tu-r23-1")
+        late_events = named_events("review_completed_late")
+        suite.check(
+            "R23",
+            "late SubagentStop after LEASE_EXPIRED is recorded and does not change state",
+            late.returncode == 0
+            and row1 is not None
+            and row1["state"] == "LEASE_EXPIRED"
+            and any(ev == "review_completed_late" and d.get("lane") == "pr-review" for ev, d in late_events),
+            "state=%s events=%s rc=%s" % (
+                None if row1 is None else row1["state"], late_events, late.returncode,
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-r26"
+        items = three_items(world, 640)
+        req_id, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        agent_id = "a" + "b" * 16
+        prompt = grant_header(batch_id, granted[1]) + "\nreview this PR"
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-r26")
+        stop = run_post(reviewer_stop_payload(sess, agent_id, message="findings: none"))
+        pending_n = pending_stop_count(agent_id)
+        pending_events = named_events("review_pending_stop")
+        row_before = item_by_tool_use(sess, "tu-r26")
+        posted = run_post(post_agent_payload(
+            project, sess, prompt, "tu-r26", agent_id=agent_id,
+        ))
+        row_after = item_by_tool_use(sess, "tu-r26")
+        batch, item_rows, budget, _grants, _events = batch_snapshot(batch_id)
+        req = request_row(req_id)
+        suite.check(
+            "R26",
+            "SubagentStop before PostToolUse is pending then applied as COMPLETED",
+            k1 == "allow"
+            and stop.returncode == 0
+            and int(pending_n) == 1
+            and row_before is not None
+            and row_before["state"] == "LAUNCHED"
+            and posted.returncode == 0
+            and row_after is not None
+            and row_after["state"] == "COMPLETED"
+            and row_after["agent_id"] == agent_id
+            and pending_stop_count(agent_id) == 0
+            and any(ev == "review_pending_stop" and d.get("lane") == "pr-review" for ev, d in pending_events)
+            and not events_have_prompt(pending_events, prompt),
+            "pending=%s before=%s after=%s rc=%s/%s" % (
+                pending_n,
+                None if row_before is None else row_before["state"],
+                None if row_after is None else row_after["state"],
+                stop.returncode, posted.returncode,
+            ),
+        )
+        suite.check(
+            "CLS",
+            "batch closes and the request becomes EXPIRED after every item finishes",
+            batch is not None
+            and batch["state"] == "CLOSED"
+            and req is not None
+            and req["state"] == "EXPIRED"
+            and all(row["state"] in ("COMPLETED", "REJECTED") for row in item_rows),
+            "batch=%s req=%s items=%s" % (
+                None if batch is None else batch["state"],
+                None if req is None else req["state"],
+                [row["state"] for row in item_rows],
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-fail"
+        items = three_items(world, 650)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        prompt = grant_header(batch_id, granted[1]) + "\nreview this PR"
+        k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-fail")
+        fail = run_post(post_failure_payload(project, sess, prompt, "tu-fail"))
+        row = item_by_tool_use(sess, "tu-fail")
+        budget = budget_states(batch_id)
+        failed_events = named_events("review_failed")
+        suite.check(
+            "FL",
+            "PostToolUseFailure marks FAILED and keeps the budget CONSUMED",
+            k1 == "allow"
+            and fail.returncode == 0
+            and row is not None
+            and row["state"] == "FAILED"
+            and row["finished"] is not None
+            and budget == ["CONSUMED"]
+            and any(ev == "review_failed" and d.get("lane") == "pr-review" for ev, d in failed_events)
+            and not events_have_prompt(failed_events, prompt),
+            "state=%s budget=%s events=%s rc=%s" % (
+                None if row is None else row["state"], budget, failed_events, fail.returncode,
+            ),
+        )
+        fail2 = run_post(post_failure_payload(project, sess, prompt, "tu-fail"))
+        suite.check(
+            "R21",
+            "replayed PostToolUseFailure stays FAILED once",
+            fail2.returncode == 0
+            and item_by_tool_use(sess, "tu-fail")["state"] == "FAILED"
+            and len(named_events("review_failed")) == 1,
+            "events=%s" % len(named_events("review_failed")),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        policy_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        policy_path.write_text("{not-json", encoding="utf-8")
+        project = ensure_project(world)
+        db = world.home / ".claude" / "logs" / "opus-arbitration" / "ledger.db"
+        events_path = world.home / ".claude" / "logs" / "opus-arbitration" / "events.jsonl"
+        stop = run_post(reviewer_stop_payload(
+            "sess-ord-stop", "a" + "1" * 16, agent_type="general-purpose",
+        ))
+        suite.check(
+            "ORD",
+            "ordinary SubagentStop with a broken lane policy does not touch the ledger",
+            stop.returncode == 0
+            and not db.exists()
+            and not events_path.exists(),
+            "rc=%s db=%s events=%s" % (stop.returncode, db.exists(), events_path.exists()),
+        )
+        posted = run_post(post_agent_payload(
+            project, "sess-ord-post", "plain prompt", "tu-ord",
+            subagent="general-purpose",
+        ))
+        review_events = []
+        if db.exists():
+            review_events = named_events(
+                "review_post_error",
+                "review_completed",
+                "review_failed",
+                "review_model_alert",
+                "review_pending_stop",
+                "review_completed_late",
+            )
+        suite.check(
+            "ORD",
+            "ordinary PostToolUse of another agent with a broken lane policy has no review events",
+            posted.returncode == 0
+            and review_events == [],
+            "rc=%s events=%s stderr=%s" % (
+                posted.returncode, review_events, posted.stderr[:200],
+            ),
+        )
+    finally:
+        world.close()
+
+    world = World()
+    try:
+        enable_lane(world)
+        install_test_reviewer(world)
+        project = ensure_project(world)
+        sess = "sess-unit"
+        items = three_items(world, 660)
+        _req, batch_id, _result = grant_batch(
+            world, sess, items, scope="review-items:1",
+        )
+        granted = item_map(batch_id)
+        prompt = grant_header(batch_id, granted[1]) + "\nreview"
+        launch_item(project, sess, batch_id, granted[1], "tu-unit")
+        now = time.time()
+        agent_id = "a" + "2" * 16
+        lane.post_agent_event(post_agent_payload(
+            project, sess, prompt, "tu-unit", agent_id=agent_id,
+        ), now)
+        row = item_by_tool_use(sess, "tu-unit")
+        lane.subagent_stop(reviewer_stop_payload(sess, agent_id), now + 1)
+        row2 = item_by_tool_use(sess, "tu-unit")
+        suite.check(
+            "UNT",
+            "direct post_agent_event then subagent_stop completes the item",
+            row is not None
+            and row["state"] == "LAUNCHED"
+            and row["agent_id"] == agent_id
+            and row2 is not None
+            and row2["state"] == "COMPLETED",
+            "after_post=%s after_stop=%s" % (
+                None if row is None else row["state"],
+                None if row2 is None else row2["state"],
+            ),
+        )
+    finally:
+        world.close()
+
+
 def main():
     suite = Suite()
     test_policy(suite)
@@ -3693,6 +4263,7 @@ def main():
     test_cli_s4_fixes(suite)
     test_batch_decision_ingest(suite)
     test_gate_launch(suite)
+    test_post_tracking(suite)
     print("Tally: %s passed, %s failed" % (suite.passed, suite.failed))
     if suite.failures:
         print("Failures:")
