@@ -72,6 +72,14 @@ class Suite:
             self.failed += 1
 
 
+def _rmtree(path, handler=None, **kw):
+    if handler is None:
+        return shutil.rmtree(path, **kw)
+    if sys.version_info >= (3, 12):
+        return shutil.rmtree(path, onexc=handler, **kw)
+    return shutil.rmtree(path, onerror=lambda f, p, ei: handler(f, p, ei[1]), **kw)
+
+
 def _rm(path):
     def onexc(func, target, _exc):
         try:
@@ -86,7 +94,7 @@ def _rm(path):
                 pass
         func(target)
 
-    shutil.rmtree(path, onexc=onexc)
+    _rmtree(path, handler=onexc)
 
 
 def _mode(path) -> int:

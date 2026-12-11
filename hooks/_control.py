@@ -81,6 +81,36 @@ def _ensure_readable_dir(path: Path) -> None:
         raise OSError(f"unreadable directory: {path}") from exc
 
 
+def _with_files_under(paths: list[Path]) -> list[Path]:
+    """Include files under each directory. glob('**') is dirs-only on Python < 3.13."""
+    seen: set[str] = set()
+    out: list[Path] = []
+
+    def add(path: Path) -> None:
+        key = os.path.normpath(os.fspath(path))
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(path)
+
+    for path in paths:
+        add(path)
+        try:
+            walk = path.is_dir() and not path.is_symlink()
+        except OSError:
+            continue
+        if not walk:
+            continue
+        for child in path.rglob("*"):
+            try:
+                if child.is_dir():
+                    continue
+            except OSError:
+                pass
+            add(child)
+    return out
+
+
 def _glob_paths(pattern: str) -> list[Path]:
     parts = Path(pattern).parts
     for index, part in enumerate(parts):
@@ -90,7 +120,11 @@ def _glob_paths(pattern: str) -> list[Path]:
         relative = str(Path(*parts[index:]))
         if not base.exists() or not base.is_dir():
             return []
-        return list(base.glob(relative))
+        found = list(base.glob(relative))
+        # Python < 3.13: a pattern ending in ** matches directories only.
+        if Path(relative).parts[-1] == "**":
+            found = _with_files_under(found)
+        return found
     return [Path(pattern)]
 
 
