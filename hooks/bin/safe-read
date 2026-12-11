@@ -60,7 +60,7 @@ HELP = """\
 | git-show REV [-- PATH\u2026] | git show | --repo <path> --stat --name-only |
 | git-log [-- PATH\u2026] | git log | --repo <path> -n <N>(1-200) --oneline -p |
 | git-blame PATH | git blame | --repo <path> -L a,b (ints) |
-| git-blob COMMIT PATH | git cat-file blob | --repo <path> |
+| git-blob COMMIT PATH | git cat-file blob | --repo <path> (timeout exits 4, same as other subcommands) |
 | rg [-e PATTERN]\u2026 | PATTERN [PATH\u2026] | rg --no-config | -n -i -l -w -F -C <n>(0-10) -g <glob> |
 | ls PATH | ls -la | \u2014 |
 | wc PATH | wc -l | \u2014 |
@@ -266,7 +266,7 @@ def _check_blob_path(path: str) -> None:
         raise Reject("PATH exceeds 1024 characters")
     if path.startswith("/") or path.startswith("-"):
         raise Reject(f"invalid PATH: {path}")
-    if any(ch in path for ch in (":", "\0", "\n", "\\")):
+    if any(ch == ":" or ch == "\\" or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path):
         raise Reject(f"invalid PATH: {path}")
     for part in path.split("/"):
         if part in (".", ".."):

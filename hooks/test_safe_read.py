@@ -2358,11 +2358,19 @@ def test_blob(mod, suite):
                 "",
                 "a\nb",
                 "a\\b",
+                "a" * 1025,
+                "a/./b",
+                "a\tb",
+                "a\rb",
+                "a\x01b",
+                "a\x1fb",
+                "a\x7fb",
             ]
             for path in cases:
+                label = f"len={len(path)}" if len(path) > 80 else repr(path)
                 code, out, err = blob(["git-blob", head, path])
-                check(code == 2 and out == "", f"{path!r} {code} {out!r} {err!r}")
-                check(err.startswith("safe-read: rejected:"), f"{path!r} {err!r}")
+                check(code == 2 and out == "", f"{label} {code} {out!r} {err!r}")
+                check(err.startswith("safe-read: rejected:"), f"{label} {err!r}")
 
         def refusals():
             (repo / "sub").mkdir()
@@ -2424,6 +2432,8 @@ def test_blob(mod, suite):
             check(code == 0 and err == "", f"help {code} {err!r}")
             check("git-blob COMMIT PATH" in out, out)
             check("git cat-file blob" in out, out)
+            check("timeout exits 4" in out, out)
+            check("same as other subcommands" in out, out)
 
         def repo_inside():
             code, out, err = blob(
