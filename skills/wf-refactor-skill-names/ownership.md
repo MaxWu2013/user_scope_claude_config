@@ -48,6 +48,9 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/kn-android-cli
 - ~/.claude/skills/wf-download-youtube-music
 - ~/.claude/skills/wf-save-obsidian-note
+- ~/.claude/skills/tl-open-url-in-chrome-profile
+- ~/.claude/skills/wf-draft-development-plan
+- ~/.claude/skills/wf-track-plan-implementation
 
 ## External
 
