@@ -20,7 +20,7 @@ type SpawnEvent = {
   subagentType?: string
 }
 
-const CONTROL_AGENTS = new Set(['opus-planner', 'opus-judge'])
+const CONTROL_AGENTS = new Set(['opus-planner', 'opus-judge', 'opus-pr-reviewer'])
 
 function spawnAgentType(event: SpawnEvent): string | null {
   const value = event.subagentType

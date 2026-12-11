@@ -14,6 +14,7 @@ import sys
 import time
 
 import _opus_arbitration as arb
+import _review_lane_names as _lane_names
 from _paths import resolve_routing_mode
 
 _db = arb._db
@@ -58,21 +59,6 @@ _BOOL_KEYS = (
     "allow_background",
 )
 _STR_KEYS = ("reviewer_agent_type", "sonnet_reviewer_agent_type")
-_REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer$")
-_RESERVED_AGENT_TYPES = frozenset({
-    "general-purpose",
-    "Plan",
-    "Explore",
-    "claude",
-    "statusline-setup",
-    "claude-code-guide",
-    "file-reader",
-    "file-writer",
-    "opus-judge",
-    "opus-planner",
-    "web-fetch",
-    "slack-sync",
-})
 _BATCH_EXPIRE_STATES = ("REQUESTED", "JUDGE_PENDING")
 _ITEM_TERMINAL = frozenset({
     "REJECTED",
@@ -206,11 +192,7 @@ def _load_lane_policy(path=None):
 
 
 def _valid_reviewer_agent_type(name):
-    if not isinstance(name, str) or not _REVIEWER_TYPE_RE.match(name):
-        return False
-    if name in _RESERVED_AGENT_TYPES:
-        return False
-    return True
+    return _lane_names.valid_reviewer_agent_type(name)
 
 
 def _validate_lane_policy(data):
@@ -1885,40 +1867,12 @@ def gate_launch(payload, tool_input, now):
             return {"allow": True}
 
 
-_DEFAULT_REVIEWER = "opus-pr-reviewer"
-_lane_reviewer_cache = None
+_DEFAULT_REVIEWER = _lane_names.DEFAULT_OPUS_REVIEWER
 
 
 def _cached_lane_reviewer_type():
-    """Cheap per-process reviewer_agent_type from the tiny lane policy JSON.
-
-    Same cache as opus-arbitration-gate._cached_lane_reviewer_type (K2):
-    (path, mtime, size) → name, falling back to the hard-coded default.
-    This is not load_lane_policy. The gate keeps its own copy so maybe_lane
-    does not import this module.
-    """
-    global _lane_reviewer_cache
-    default = _DEFAULT_REVIEWER
-    try:
-        path = lane_policy_path()
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-            return default
-        key = (path, info.st_mtime, info.st_size)
-        cached = _lane_reviewer_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        name = default
-        if isinstance(data, dict):
-            raw = data.get("reviewer_agent_type")
-            if isinstance(raw, str) and raw.strip():
-                name = raw.strip()
-        _lane_reviewer_cache = (key, name)
-        return name
-    except Exception:
-        return default
+    """Cheap per-process reviewer_agent_type from the tiny lane policy JSON."""
+    return _lane_names.reviewer_names()[0]
 
 
 def _payload_session(payload):

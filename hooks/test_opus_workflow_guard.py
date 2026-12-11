@@ -465,6 +465,8 @@ def test_role_tools(suite):
         "Bash",
         "Write",
         "Edit",
+        "Grep",
+        "Glob",
         "Agent",
         "Workflow",
     )
@@ -948,6 +950,256 @@ def test_control_agent_workers(suite):
         world.close()
 
 
+REVIEWER_ALLOWED = ("Read", "Grep", "Glob", "SubagentHandback")
+REVIEWER_DENIED = (
+    "Bash",
+    "Edit",
+    "Write",
+    "MultiEdit",
+    "NotebookEdit",
+    "Agent",
+    "Task",
+    "Skill",
+    "Workflow",
+    "SendMessage",
+    "WebFetch",
+)
+LANE_POLICY = ROOT / "data" / "opus-pr-review-policy.json"
+
+
+def _deny_code(agent_type, tool):
+    if agent_type == "opus-pr-reviewer":
+        return "OPUS_ROLE_TOOL_DENIED %s" % tool
+    return "REVIEWER_TOOL_DENIED %s" % tool
+
+
+def _write_lane_policy(world, **overrides):
+    data = json.loads(LANE_POLICY.read_text(encoding="utf-8"))
+    data.update(overrides)
+    path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_reviewer_role_tools(suite):
+    world = base.World()
+    try:
+        for agent_type in ("opus-pr-reviewer", "sonnet-pr-reviewer"):
+            for tool in REVIEWER_ALLOWED:
+                proc = run_guard(
+                    world, _role_payload(world, agent_type, tool, "%s-%s" % (agent_type, tool)),
+                )
+                suite.check(
+                    "R09",
+                    "%s %s is allowed" % (agent_type, tool),
+                    proc.returncode == 0 and proc.stdout == "",
+                    "code=%s stdout=%r" % (proc.returncode, proc.stdout[:120]),
+                )
+            for tool in REVIEWER_DENIED:
+                kind, reason = base.verdict(run_guard(
+                    world, _role_payload(world, agent_type, tool, "%s-%s" % (agent_type, tool)),
+                ))
+                suite.check(
+                    "R09",
+                    "%s %s is denied" % (agent_type, tool),
+                    kind == "deny" and reason == _deny_code(agent_type, tool),
+                    reason[:200],
+                )
+        _write_lane_policy(world)
+        path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        path.write_text("{", encoding="utf-8")
+        kind, reason = base.verdict(run_guard(
+            world, _role_payload(world, "opus-pr-reviewer", "Bash", "corrupt-opus-bash"),
+        ))
+        sonnet_kind, sonnet_reason = base.verdict(run_guard(
+            world, _role_payload(world, "sonnet-pr-reviewer", "Edit", "corrupt-sonnet-edit"),
+        ))
+        suite.check(
+            "R09",
+            "a corrupt lane policy still restricts the default reviewer names",
+            kind == "deny" and reason == "OPUS_ROLE_TOOL_DENIED Bash"
+            and sonnet_kind == "deny" and sonnet_reason == "REVIEWER_TOOL_DENIED Edit",
+            "opus=%s %s sonnet=%s %s" % (kind, reason[:80], sonnet_kind, sonnet_reason[:80]),
+        )
+        path.unlink()
+        missing_kind, missing_reason = base.verdict(run_guard(
+            world, _role_payload(world, "opus-pr-reviewer", "Write", "missing-opus-write"),
+        ))
+        suite.check(
+            "R09",
+            "a missing lane policy still restricts the default reviewer names",
+            missing_kind == "deny" and missing_reason == "OPUS_ROLE_TOOL_DENIED Write",
+            missing_reason[:200],
+        )
+        _write_lane_policy(
+            world,
+            reviewer_agent_type="custom-opus-pr-reviewer",
+            sonnet_reviewer_agent_type="custom-sonnet-pr-reviewer",
+        )
+        custom_kind, custom_reason = base.verdict(run_guard(
+            world, _role_payload(world, "custom-opus-pr-reviewer", "Bash", "custom-opus-bash"),
+        ))
+        custom_sonnet_kind, custom_sonnet_reason = base.verdict(run_guard(
+            world, _role_payload(
+                world, "custom-sonnet-pr-reviewer", "Edit", "custom-sonnet-edit",
+            ),
+        ))
+        old_kind, old_reason = base.verdict(run_guard(
+            world, _role_payload(world, "opus-pr-reviewer", "Bash", "renamed-old-opus"),
+        ))
+        suite.check(
+            "R09",
+            "lane policy names replace the default reviewer types",
+            custom_kind == "deny" and custom_reason == "OPUS_ROLE_TOOL_DENIED Bash"
+            and custom_sonnet_kind == "deny"
+            and custom_sonnet_reason == "REVIEWER_TOOL_DENIED Edit"
+            and old_kind == "allow",
+            "custom=%s %s sonnet=%s %s old=%s %s" % (
+                custom_kind, custom_reason[:80],
+                custom_sonnet_kind, custom_sonnet_reason[:80],
+                old_kind, old_reason[:80],
+            ),
+        )
+    finally:
+        world.close()
+
+
+def test_reviewer_workflow_workers(suite):
+    world = base.World()
+    try:
+        session_id = "sess-reviewer-wf"
+        prompt_id = "prompt-reviewer-wf"
+        launch_workflow(world, session_id, prompt_id)
+        opus_id = "a3333333333333333"
+        sonnet_id = "a4444444444444444"
+        transcript, _path = write_transcript(
+            world, session_id, opus_id, "claude-sonnet-5-5",
+        )
+        write_transcript(world, session_id, sonnet_id, "claude-sonnet-5-5")
+        start_worker(
+            world, session_id, opus_id, prompt_id, transcript, agent_type="opus-pr-reviewer",
+        )
+        start_worker(
+            world, session_id, sonnet_id, prompt_id, transcript, agent_type="sonnet-pr-reviewer",
+        )
+        opus_read = worker_read(world, session_id, opus_id, transcript, prompt_id)
+        opus_read["agent_type"] = "opus-pr-reviewer"
+        opus_kind, opus_reason = base.verdict(run_guard(world, opus_read))
+        sonnet_read = worker_read(world, session_id, sonnet_id, transcript, prompt_id)
+        sonnet_read["agent_type"] = "sonnet-pr-reviewer"
+        sonnet_read["tool_use_id"] = "read-sonnet-pr-reviewer"
+        sonnet_proc = run_guard(world, sonnet_read)
+        suite.check(
+            "R10",
+            "opus-pr-reviewer is denied as a Workflow worker; sonnet-pr-reviewer is allowed",
+            opus_kind == "deny" and opus_reason == _control_reason("opus-pr-reviewer")
+            and sonnet_proc.returncode == 0 and sonnet_proc.stdout == "",
+            "opus=%s %s sonnet code=%s stdout=%r" % (
+                opus_kind, opus_reason[:120], sonnet_proc.returncode, sonnet_proc.stdout[:80],
+            ),
+        )
+    finally:
+        world.close()
+
+
+def _load_guard_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("opus_workflow_guard_names", GUARD)
+    guard = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(guard)
+    return guard
+
+
+def _load_gate_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "opus_gate_reviewer_names", ROOT / "opus-arbitration-gate.py",
+    )
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
+
+
+def _caller_names(gate, lane, guard):
+    return (
+        gate._cached_lane_reviewer_type(),
+        lane._cached_lane_reviewer_type(),
+        guard._reviewer_role_names(),
+    )
+
+
+def test_reviewer_name_helper(suite):
+    import _review_lane as lane
+    import _review_lane_names as names
+
+    defaults = (names.DEFAULT_OPUS_REVIEWER, names.DEFAULT_SONNET_REVIEWER)
+    gate = _load_gate_mod()
+    guard = _load_guard_mod()
+    world = base.World()
+    try:
+        _write_lane_policy(
+            world,
+            reviewer_agent_type="custom-opus-pr-reviewer",
+            sonnet_reviewer_agent_type="custom-sonnet-pr-reviewer",
+        )
+        expected = ("custom-opus-pr-reviewer", "custom-sonnet-pr-reviewer")
+        gate_name, lane_name, guard_pair = _caller_names(gate, lane, guard)
+        suite.check(
+            "A0",
+            "gate, lane and guard agree on a valid policy's reviewer names",
+            names.reviewer_names() == expected
+            and gate_name == expected[0]
+            and lane_name == expected[0]
+            and guard_pair == expected,
+            "names=%s gate=%s lane=%s guard=%s" % (
+                names.reviewer_names(), gate_name, lane_name, guard_pair,
+            ),
+        )
+        _write_lane_policy(world, reviewer_agent_type="general-purpose")
+        gate_name, lane_name, guard_pair = _caller_names(gate, lane, guard)
+        suite.check(
+            "A0",
+            "an invalid reviewer name falls back to the defaults for all three callers",
+            names.reviewer_names() == defaults
+            and gate_name == defaults[0]
+            and lane_name == defaults[0]
+            and guard_pair == defaults,
+            "names=%s gate=%s lane=%s guard=%s" % (
+                names.reviewer_names(), gate_name, lane_name, guard_pair,
+            ),
+        )
+        path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        path.write_text("{", encoding="utf-8")
+        gate_name, lane_name, guard_pair = _caller_names(gate, lane, guard)
+        suite.check(
+            "A0",
+            "a corrupt policy falls back to the defaults for all three callers",
+            names.reviewer_names() == defaults
+            and gate_name == defaults[0]
+            and lane_name == defaults[0]
+            and guard_pair == defaults,
+            "names=%s gate=%s lane=%s guard=%s" % (
+                names.reviewer_names(), gate_name, lane_name, guard_pair,
+            ),
+        )
+        path.unlink()
+        gate_name, lane_name, guard_pair = _caller_names(gate, lane, guard)
+        suite.check(
+            "A0",
+            "a missing policy falls back to the defaults for all three callers",
+            names.reviewer_names() == defaults
+            and gate_name == defaults[0]
+            and lane_name == defaults[0]
+            and guard_pair == defaults,
+            "names=%s gate=%s lane=%s guard=%s" % (
+                names.reviewer_names(), gate_name, lane_name, guard_pair,
+            ),
+        )
+    finally:
+        world.close()
+
+
 def test_query_source_cache(suite):
     """The transcript querySource is read once per worker."""
     import importlib.util
@@ -989,6 +1241,9 @@ def main():
     suite = base.Suite()
     test_guard(suite)
     test_role_tools(suite)
+    test_reviewer_role_tools(suite)
+    test_reviewer_workflow_workers(suite)
+    test_reviewer_name_helper(suite)
     test_replan_surface(suite)
     test_custom_workers(suite)
     test_control_agent_workers(suite)

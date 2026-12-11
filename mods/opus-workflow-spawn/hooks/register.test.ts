@@ -260,7 +260,7 @@ test('workflow spawn of opus-planner or opus-judge is denied and not counted', a
   })
   const reason =
     'WORKFLOW_CONTROL_AGENT_DENIED agent_type=%s: planner and judge run only through arbitration from the main session.'
-  for (const agentType of ['opus-planner', 'opus-judge'] as const) {
+  for (const agentType of ['opus-planner', 'opus-judge', 'opus-pr-reviewer'] as const) {
     const input = workflow('wf_control', 1, 'opus')
     input.subagentType = agentType
     const denied = await $.agent.spawn(input)
@@ -270,14 +270,15 @@ test('workflow spawn of opus-planner or opus-judge is denied and not counted', a
   expect(admitted.agentId).toBe('worker-after-control')
   expect(nexts).toBe(1)
   const lines = spawnLog(writes, 'sess-control-agent')
-  expect(lines.map(line => line.decision)).toEqual(['deny', 'deny', 'allow'])
+  expect(lines.map(line => line.decision)).toEqual(['deny', 'deny', 'deny', 'allow'])
   expect(lines[0]).toMatchObject({
     agentType: 'opus-planner',
     decision: 'deny',
     reason: reason.replace('%s', 'opus-planner'),
   })
   expect(lines[1]?.agentType).toBe('opus-judge')
-  expect(lines[2]).toMatchObject({ agentType: 'general-purpose', decision: 'allow', agentId: 'worker-after-control' })
+  expect(lines[2]?.agentType).toBe('opus-pr-reviewer')
+  expect(lines[3]).toMatchObject({ agentType: 'general-purpose', decision: 'allow', agentId: 'worker-after-control' })
 })
 
 test('a cap denial is logged as deny and the admitted spawn stays allow', async ($, on) => {

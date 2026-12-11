@@ -9,7 +9,6 @@ error denies only when Opus is still possible.
 import hashlib
 import json
 import os
-import re
 import sqlite3
 import stat
 import sys
@@ -80,8 +79,6 @@ def _deny_agent(data, reason):
 
 
 _LANE_REVIEWER_DEFAULT = "opus-pr-reviewer"
-_LANE_REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer$")
-_lane_reviewer_cache = None
 
 
 def _cached_lane_reviewer_type():
@@ -89,32 +86,12 @@ def _cached_lane_reviewer_type():
 
     Falls back to the hard-coded default. Used only for maybe_lane; the lane
     block still loads policy through _review_lane when maybe_lane is true.
-    Names that do not match the reviewer pattern are ignored (default used).
     """
-    global _lane_reviewer_cache
-    default = _LANE_REVIEWER_DEFAULT
     try:
-        path = os.path.join(os.path.dirname(arb.policy_path()), "opus-pr-review-policy.json")
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
-            return default
-        key = (path, info.st_mtime, info.st_size)
-        cached = _lane_reviewer_cache
-        if cached is not None and cached[0] == key:
-            return cached[1]
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        name = default
-        if isinstance(data, dict):
-            raw = data.get("reviewer_agent_type")
-            if isinstance(raw, str) and raw.strip():
-                candidate = raw.strip()
-                if _LANE_REVIEWER_TYPE_RE.match(candidate):
-                    name = candidate
-        _lane_reviewer_cache = (key, name)
-        return name
+        import _review_lane_names as _lane_names
+        return _lane_names.reviewer_names()[0]
     except Exception:
-        return default
+        return _LANE_REVIEWER_DEFAULT
 
 
 def _deny_lane_error(data):

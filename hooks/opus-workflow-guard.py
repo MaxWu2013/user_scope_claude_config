@@ -8,7 +8,9 @@ workflow-subagent, or any other agent type whose transcript or spawn log shows
 a workflow run. Worker PreToolUse failures deny. Start and Stop never block.
 The opus-judge and opus-planner roles may use Read and SubagentHandback and
 no other tool, and that deny still applies when one of those roles is also a
-workflow worker.
+workflow worker. Reviewer roles may use Read, Grep, Glob and SubagentHandback;
+opus-pr-reviewer is also a Workflow control-agent deny, sonnet-pr-reviewer is
+not.
 """
 
 import json
@@ -16,7 +18,8 @@ import os
 import sys
 
 _DELEGATION = frozenset({"Agent", "Task", "SendMessage", "Workflow", "Skill"})
-_CONTROL_AGENTS = frozenset({"opus-planner", "opus-judge"})
+_CONTROL_AGENTS = frozenset({"opus-planner", "opus-judge", "opus-pr-reviewer"})
+_REVIEWER_TOOLS = frozenset({"Read", "Grep", "Glob", "SubagentHandback"})
 _GENERIC_AGENT_TYPES = frozenset({"", "workflow-subagent"})
 _TRIVIAL_TOOLS = frozenset({
     "Read",
@@ -160,6 +163,41 @@ def _role_tool_result(data):
         return "allow"
     shown = tool if isinstance(tool, str) else ""
     _deny("OPUS_ROLE_TOOL_DENIED %s" % shown)
+    return "deny"
+
+
+def _reviewer_role_names():
+    """Cached (opus reviewer, sonnet reviewer) from the tiny lane policy JSON."""
+    root = os.path.dirname(os.path.realpath(__file__))
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    import _review_lane_names
+    return _review_lane_names.reviewer_names()
+
+
+def _reviewer_tool_result(data):
+    """'allow' for reviewer Read, Grep, Glob and SubagentHandback, 'deny' otherwise.
+
+    None means the payload is not a PreToolUse from a reviewer role.
+    Policy is read only on this branch. A missing or malformed policy uses
+    opus-pr-reviewer and sonnet-pr-reviewer. A deny has already been written.
+    """
+    if not isinstance(data, dict) or data.get("hook_event_name") != "PreToolUse":
+        return None
+    agent_type = data.get("agent_type")
+    if not isinstance(agent_type, str) or agent_type == "":
+        return None
+    opus, sonnet = _reviewer_role_names()
+    if agent_type != opus and agent_type != sonnet:
+        return None
+    tool = data.get("tool_name")
+    if tool in _REVIEWER_TOOLS:
+        return "allow"
+    shown = tool if isinstance(tool, str) else ""
+    if agent_type == opus:
+        _deny("OPUS_ROLE_TOOL_DENIED %s" % shown)
+    else:
+        _deny("REVIEWER_TOOL_DENIED %s" % shown)
     return "deny"
 
 
@@ -357,10 +395,10 @@ def _recorded_agent_type(agent_model, data):
 
 
 def _control_agent_name(agent_model, data, row=None):
-    """opus-planner or opus-judge when this worker is one of those definitions.
+    """Control-agent type when this worker is opus-planner, opus-judge or opus-pr-reviewer.
 
     A specific hook agent_type that is not a control agent still loses to a
-    transcript querySource of opus-planner or opus-judge.
+    transcript querySource of one of those names.
     """
     named = _specific_agent_type(data)
     if named in _CONTROL_AGENTS:
@@ -613,6 +651,8 @@ def main():
                 return _deny("WORKFLOW_GUARD_ERROR")
     if isinstance(data, dict):
         role = _role_tool_result(data)
+        if role is None:
+            role = _reviewer_tool_result(data)
         if role == "deny":
             return 0
         if role == "allow" and not worker:

@@ -4718,15 +4718,15 @@ def test_post_tracking(suite):
         k1, r1 = launch_item(project, sess, batch_id, granted[1], "tu-p2")
         policy_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
         policy_data = json.loads(policy_path.read_text(encoding="utf-8"))
-        policy_data["reviewer_agent_type"] = "custom-opus-reviewer"
+        policy_data["reviewer_agent_type"] = "custom-opus-pr-reviewer"
         policy_path.write_text(json.dumps(policy_data), encoding="utf-8")
         posted = run_post(post_agent_payload(
             project, sess, "plain review no header", "tu-p2",
-            agent_id=agent_id, subagent="custom-opus-reviewer",
+            agent_id=agent_id, subagent="custom-opus-pr-reviewer",
         ))
         row = item_by_tool_use(sess, "tu-p2")
         stop = run_post(reviewer_stop_payload(
-            sess, agent_id, agent_type="custom-opus-reviewer",
+            sess, agent_id, agent_type="custom-opus-pr-reviewer",
         ))
         row2 = item_by_tool_use(sess, "tu-p2")
         suite.check(
