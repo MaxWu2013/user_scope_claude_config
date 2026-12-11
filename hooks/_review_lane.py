@@ -568,7 +568,7 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MANIFEST_LINE_RE = re.compile(r"^([0-9a-f]{64}) [ *](.+)$")
 _SCOPE_RE = re.compile(r"^review-items:[0-9]+(?:,[0-9]+)*$")
 _GRANT_HEADER_RE = re.compile(
-    r"^REVIEW-GRANT batch=(\S+) item=(\d+) repo=(\S+) pr=(\d+) "
+    r"^REVIEW-GRANT batch=(\S+) item=([0-9]+) repo=(\S+) pr=([0-9]+) "
     r"base=([0-9a-f]{40}) head=([0-9a-f]{40}) inputs=(\S+) digest=([0-9a-f]{64})$"
 )
 _REQUIRED_BUNDLE = ("meta.json", "pr.diff", "changed_files.txt")
@@ -1665,6 +1665,10 @@ def gate_launch(payload, tool_input, now):
     item_no = int(item_s)
     pr = int(pr_s)
 
+    # Bundle digest is checked here, before the transaction. The stored
+    # binding_digest is compared inside the transaction below. A change
+    # between those two points is accepted: the reviewer reads files at
+    # run time, and any later change shows up in the post-run audit.
     items, _reason = _revalidate_header_bundle(inputs, digest)
     if items is None:
         return _launch_denied(session_id, "REVIEW_INPUT_CHANGED")
@@ -1682,12 +1686,24 @@ def gate_launch(payload, tool_input, now):
 
             if tool_use_id:
                 replay = conn.execute(
-                    """SELECT i.state AS state FROM review_items i
+                    """SELECT i.state AS state, i.batch_id AS batch_id,
+                              i.item_no AS item_no
+                       FROM review_items i
                        JOIN review_batches b ON b.batch_id = i.batch_id
                        WHERE b.session_id=? AND i.tool_use_id=?""",
                     (session_id, tool_use_id),
                 ).fetchone()
                 if replay is not None and replay["state"] in _LAUNCHED_OR_LATER:
+                    if (
+                        replay["batch_id"] != batch_id
+                        or int(replay["item_no"]) != item_no
+                    ):
+                        return _launch_denied(
+                            session_id,
+                            "REVIEW_SCOPE_MISMATCH",
+                            extra={"batch_id": batch_id, "item_no": item_no},
+                            conn=conn,
+                        )
                     return {"allow": True, "replay": True}
 
             row = conn.execute(
@@ -1701,7 +1717,7 @@ def gate_launch(payload, tool_input, now):
             state = row["state"]
             uses_left = row["grant_uses_left"]
             grant_expires = row["grant_expires"]
-            expired = grant_expires is not None and grant_expires <= now
+            expired = grant_expires is None or grant_expires <= now
             live = (
                 state == "GRANTED"
                 and int(uses_left or 0) == 1
@@ -1742,6 +1758,8 @@ def gate_launch(payload, tool_input, now):
                     extra={"batch_id": batch_id, "item_no": item_no},
                     conn=conn,
                 )
+            # Stored binding compared inside the transaction (see pre-tx
+            # bundle digest check above).
             expected = _item_binding_digest(
                 session_id,
                 reviewer_type,

@@ -3620,10 +3620,15 @@ def test_gate_launch(suite):
                    WHERE batch_id IN (?, ?) AND state='LAUNCHED'""",
                 (batch_a, batch_b),
             ).fetchone()[0]
+        denied = [item for item in results if item[0] != "allow"]
         suite.check(
             "R08",
             "2 threads x 3 launches allow at most 2 while none has finished",
-            len(allowed) <= 2 and int(launched_n) <= 2,
+            len(results) == 6
+            and 1 <= len(allowed) <= 2
+            and int(launched_n) == len(allowed)
+            and len(denied) == 6 - len(allowed)
+            and all(item[1].startswith("REVIEW_CONCURRENCY_LIMIT") for item in denied),
             "allowed=%s launched=%s results=%s" % (len(allowed), launched_n, results),
         )
 
@@ -3689,6 +3694,160 @@ def test_gate_launch(suite):
             and '"permissionDecision": "allow"' not in proc.stdout
             and '"permissionDecision":"allow"' not in proc.stdout,
             "kind=%s reason=%s stdout=%s" % (kind, reason, proc.stdout[:200]),
+        )
+
+        for attr in ("load_lane_policy", "is_lane_launch", "lane_active"):
+            original_fn = getattr(lane, attr)
+
+            def _raise(*_args, _name=attr, **_kwargs):
+                raise RuntimeError("injected %s" % _name)
+
+            setattr(lane, attr, _raise)
+            try:
+                proc = run_gate_inprocess(gate, payload_boom)
+            finally:
+                setattr(lane, attr, original_fn)
+            kind, reason = verdict(proc)
+            suite.check(
+                "K1",
+                "exception in %s is REVIEW_LANE_ERROR and never falls through" % attr,
+                kind == "deny" and reason.startswith("REVIEW_LANE_ERROR"),
+                "kind=%s reason=%s" % (kind, reason),
+            )
+
+        original_load = lane.load_lane_policy
+
+        def _raise_load(*_args, **_kwargs):
+            raise RuntimeError("load_lane_policy should not run")
+
+        lane.load_lane_policy = _raise_load
+        try:
+            proc = run_gate_inprocess(gate, reviewer_payload(
+                project, "sess-k1-nolan", "hello", "tu-k1-nolan",
+                subagent="general-purpose",
+                model="haiku",
+            ))
+        finally:
+            lane.load_lane_policy = original_load
+        kind, reason = verdict(proc)
+        suite.check(
+            "K1",
+            "when maybe_lane is false the lane block does not load policy",
+            kind == "allow",
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
+        install_test_reviewer(world, model="sonnet")
+        kind, reason = verdict(run_gate(reviewer_payload(
+            project, "sess-k1-sonnet", "REVIEW-GRANT placeholder", "tu-k1-sonnet",
+        )))
+        suite.check(
+            "K1",
+            "maybe_lane + active lane + sonnet reviewer is REVIEWER_DEFINITION_INVALID, not allow",
+            kind == "deny" and reason.startswith("REVIEWER_DEFINITION_INVALID"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        install_test_reviewer(world)
+
+        k2_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        k2_data = json.loads(k2_path.read_text(encoding="utf-8"))
+        k2_data["enabled"] = True
+        k2_data["reviewer_agent_type"] = "custom-opus-reviewer"
+        k2_path.write_text(json.dumps(k2_data), encoding="utf-8")
+        kind, reason = verdict(run_gate(reviewer_payload(
+            project, "sess-k2", "plain review no header", "tu-k2",
+            subagent="custom-opus-reviewer",
+        )))
+        suite.check(
+            "K2",
+            "maybe_lane matches the policy reviewer_agent_type, not only the default",
+            kind == "deny" and reason.startswith("REVIEW_GRANT_MISSING"),
+            "kind=%s reason=%s" % (kind, reason),
+        )
+        reset_enabled_lane(world)
+        set_lane_limits(
+            world,
+            max_concurrent_reviewers_per_session=2,
+            max_items_per_batch=4,
+            max_batches_per_session=8,
+            max_batch_judgments_per_session=8,
+            max_reviews_per_session=20,
+            max_reviews_per_day=80,
+        )
+
+        k3_sess = "sess-k3"
+        k3_items = three_items(world, 700)
+        _req_k3, batch_k3, _res_k3 = grant_batch(
+            world, k3_sess, k3_items, scope="review-items:1,2",
+        )
+        granted_k3 = item_map(batch_k3)
+        k3_first, k3_first_reason = launch_item(
+            project, k3_sess, batch_k3, granted_k3[1], "tu-k3",
+        )
+        k3_kind, k3_reason = verdict(run_gate(reviewer_payload(
+            project, k3_sess, grant_header(batch_k3, granted_k3[2]) + "\n",
+            "tu-k3",
+        )))
+        k3_states = {row[0]: row for row in item_state_snapshot(batch_k3)}
+        suite.check(
+            "K3",
+            "replay with the same tool_use_id but a different item is REVIEW_SCOPE_MISMATCH",
+            k3_first == "allow"
+            and k3_kind == "deny"
+            and k3_reason.startswith("REVIEW_SCOPE_MISMATCH")
+            and k3_states[1][1] == "LAUNCHED"
+            and k3_states[2][1] == "GRANTED"
+            and k3_states[2][3] is None,
+            "first=%s/%s replay=%s/%s states=%s" % (
+                k3_first, k3_first_reason, k3_kind, k3_reason, k3_states,
+            ),
+        )
+
+        k4_sess = "sess-k4"
+        k4_items = three_items(world, 710)
+        _req_k4, batch_k4, _res_k4 = grant_batch(
+            world, k4_sess, k4_items, scope="review-items:1",
+        )
+        granted_k4 = item_map(batch_k4)
+        with arb._db() as conn:
+            with arb._Tx(conn):
+                conn.execute(
+                    "UPDATE review_items SET grant_expires=NULL WHERE batch_id=? AND item_no=1",
+                    (batch_k4,),
+                )
+        k4_kind, k4_reason = launch_item(
+            project, k4_sess, batch_k4, granted_k4[1], "tu-k4",
+        )
+        suite.check(
+            "K4",
+            "NULL grant_expires is treated as expired in gate_launch",
+            k4_kind == "deny" and k4_reason.startswith("REVIEW_GRANT_MISSING"),
+            "kind=%s reason=%s" % (k4_kind, k4_reason),
+        )
+
+        k5_sess = "sess-k5"
+        k5_items = three_items(world, 720)
+        _req_k5, batch_k5, _res_k5 = grant_batch(
+            world, k5_sess, k5_items, scope="review-items:1",
+        )
+        granted_k5 = item_map(batch_k5)
+        k5_header = grant_header(batch_k5, granted_k5[1])
+        item_ascii = str(int(granted_k5[1]["item_no"]))
+        item_arabic = "".join(chr(0x0660 + int(ch)) for ch in item_ascii)
+        k5_bad = k5_header.replace(
+            " item=%s " % item_ascii, " item=%s " % item_arabic, 1,
+        )
+        k5_kind, k5_reason = verdict(run_gate(reviewer_payload(
+            project, k5_sess, k5_bad + "\n", "tu-k5",
+        )))
+        suite.check(
+            "K5",
+            "Unicode digits in the grant header are REVIEW_GRANT_MISSING",
+            k5_kind == "deny"
+            and k5_reason.startswith("REVIEW_GRANT_MISSING")
+            and item_arabic in k5_bad
+            and item_arabic != item_ascii,
+            "kind=%s reason=%s header=%s" % (k5_kind, k5_reason, k5_bad),
         )
     finally:
         world.close()
