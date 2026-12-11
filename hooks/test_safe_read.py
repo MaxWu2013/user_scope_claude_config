@@ -2301,6 +2301,227 @@ def test_r(mod, suite):
     suite.case("R10 known LFS names before the cap", r10)
 
 
+def test_blob(mod, suite):
+    """git-blob: hex commit + repo-relative path, raw cat-file bytes."""
+    repo = make_repo("safe-read-blob-")
+    outside = None
+    home = None
+    try:
+        first = run_git(repo, "rev-parse", "HEAD~1").stdout.strip()
+        head = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+        check(len(first) >= 7 and len(head) >= 7, "expected full oids")
+
+        def blob(argv, cwd=None, project=None, env_extra=None):
+            return invoke(
+                mod, argv, cwd or repo, project or repo, env_extra=env_extra,
+            )
+
+        def happy():
+            code, out, err = blob(["git-blob", first, "hello.txt"])
+            check(code == 0 and err == "", f"first {code} {err!r} {out!r}")
+            check(out == "hello\n", f"first bytes {out!r}")
+            code, out, err = blob(["git-blob", head, "hello.txt"])
+            check(code == 0 and err == "", f"head {code} {err!r} {out!r}")
+            check(out == "hello\nworld\n", f"head bytes {out!r}")
+            check("dirty" not in out, "worktree leaked")
+
+        def abbreviated():
+            code, out, err = blob(["git-blob", head[:7], "hello.txt"])
+            check(code == 0 and err == "", f"abbrev {code} {err!r} {out!r}")
+            check(out == "hello\nworld\n", f"abbrev bytes {out!r}")
+
+        def rejected_commit():
+            cases = [
+                "HEAD",
+                "main",
+                "abc",
+                "ABCDEF0",
+                "-x",
+                "a..b",
+                "HEAD~1",
+                f"{head[:7]}:x",
+                head[:7] + "\n",
+            ]
+            for commit in cases:
+                code, out, err = blob(["git-blob", commit, "hello.txt"])
+                check(code == 2 and out == "", f"{commit!r} {code} {out!r} {err!r}")
+                check(err.startswith("safe-read: rejected:"), f"{commit!r} {err!r}")
+
+        def rejected_path():
+            cases = [
+                "../x",
+                "/etc/passwd",
+                "a/../b",
+                "-x",
+                "a:b",
+                "./a",
+                "",
+                "a\nb",
+                "a\\b",
+            ]
+            for path in cases:
+                code, out, err = blob(["git-blob", head, path])
+                check(code == 2 and out == "", f"{path!r} {code} {out!r} {err!r}")
+                check(err.startswith("safe-read: rejected:"), f"{path!r} {err!r}")
+
+        def refusals():
+            (repo / "sub").mkdir()
+            (repo / "sub" / "nested.txt").write_text("nested\n", encoding="utf-8")
+            (repo / "binary.bin").write_bytes(b"ok\x00no\n")
+            run_git(repo, "add", "sub/nested.txt", "binary.bin")
+            run_git(repo, "commit", "-q", "-m", "blob-extra")
+            extra = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            code, out, err = blob(["git-blob", extra, "sub"])
+            check(code == 3 and out == "", f"dir {code} {out!r} {err!r}")
+            check("not a blob (tree)" in err, err)
+            code, out, err = blob(["git-blob", extra, "no-such.txt"])
+            check(code == 3 and out == "", f"missing {code} {out!r} {err!r}")
+            check("path not found in commit" in err, err)
+            code, out, err = blob(["git-blob", extra, "binary.bin"])
+            check(code == 3 and out == "", f"binary {code} {out!r} {err!r}")
+            check("binary blob" in err, err)
+            code, out, err = blob(["git-blob", extra, "sub/nested.txt"])
+            check(code == 0 and out == "nested\n" and err == "", f"nested {code} {out!r} {err!r}")
+
+        def repo_outside():
+            nonlocal outside
+            outside = make_repo("safe-read-blob-out-")
+            code, out, err = blob(
+                ["git-blob", "--repo", str(outside), head, "hello.txt"],
+            )
+            check(code == 2 and out == "", f"outside {code} {out!r} {err!r}")
+            check("outside allowed roots" in err, err)
+
+        def unknown_commit():
+            fake = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            code, out, err = blob(["git-blob", fake, "hello.txt"])
+            check(code == 2 and out == "", f"unknown {code} {out!r} {err!r}")
+            check("unknown commit" in err, err)
+
+        def no_textconv():
+            (repo / ".gitattributes").write_text("*.txt diff=x\n", encoding="utf-8")
+            run_git(repo, "config", "diff.x.textconv", "sh -c 'echo CONVERTED; touch MARKER_TXT'")
+            before = marker_names(repo)
+            code, out, err = blob(["git-blob", head, "hello.txt"])
+            check(code == 0 and err == "", f"textconv {code} {err!r} {out!r}")
+            check(out == "hello\nworld\n", f"textconv bytes {out!r}")
+            check("CONVERTED" not in out, out)
+            check(marker_names(repo) == before, marker_names(repo))
+
+        def truncation():
+            big = repo / "big-blob.txt"
+            big.write_text(("A" * 80 + "\n") * 4000, encoding="utf-8")
+            run_git(repo, "add", "big-blob.txt")
+            run_git(repo, "commit", "-q", "-m", "big")
+            sha = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+            code, out, err = blob(["git-blob", sha, "big-blob.txt"])
+            check(code == 0, f"trunc {code} {err!r}")
+            check("[safe-read: output truncated at " in out, f"no marker {out[-120:]!r}")
+            check(len(out.encode("utf-8")) <= MAX_STDOUT, f"stdout {len(out.encode('utf-8'))}")
+
+        def help_row():
+            code, out, err = blob(["help"])
+            check(code == 0 and err == "", f"help {code} {err!r}")
+            check("git-blob COMMIT PATH" in out, out)
+            check("git cat-file blob" in out, out)
+
+        def repo_inside():
+            code, out, err = blob(
+                ["git-blob", "--repo", str(repo), head, "hello.txt"],
+            )
+            check(code == 0 and err == "" and out == "hello\nworld\n", f"--repo {code} {err!r} {out!r}")
+
+        def filters_refuse():
+            run_git(repo, "config", "filter.x.clean", "touch MARKER_FILTER")
+            code, out, err = blob(["git-blob", head, "hello.txt"])
+            check(code == 3 and out == "", f"filter {code} {out!r} {err!r}")
+            check("repo defines filters" in err, err)
+
+        def lfs_pointer_note():
+            nonlocal home
+            home = Path(os.path.realpath(tempfile.mkdtemp(prefix="safe-read-blob-lfs-")))
+            lfs_repo = Path(os.path.realpath(tempfile.mkdtemp(prefix="safe-read-blob-lfs-repo-")))
+            try:
+                setup = git_env()
+                setup["HOME"] = str(home)
+                setup["GIT_CONFIG_NOSYSTEM"] = "1"
+
+                def git_at(*args):
+                    completed = subprocess.run(
+                        ["git", *args],
+                        cwd=lfs_repo,
+                        env=setup,
+                        text=True,
+                        capture_output=True,
+                        check=False,
+                    )
+                    if completed.returncode != 0:
+                        raise AssertionError(
+                            f"git {' '.join(args)} -> {completed.returncode}: "
+                            f"{completed.stderr.strip()}"
+                        )
+                    return completed
+
+                git_at("init", "-q", "-b", "main")
+                (lfs_repo / ".gitattributes").write_text(
+                    "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+                    encoding="utf-8",
+                )
+                pointer = (
+                    "version https://git-lfs.github.com/spec/v1\n"
+                    "oid sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+                    "size 3\n"
+                )
+                (lfs_repo / "a.bin").write_text(pointer, encoding="utf-8")
+                git_at("add", ".gitattributes", "a.bin")
+                git_at("commit", "-q", "-m", "lfs")
+                sha = git_at("rev-parse", "HEAD").stdout.strip()
+                (home / ".gitconfig").write_text(
+                    "[filter \"lfs\"]\n"
+                    "\tclean = git-lfs clean -- %f\n"
+                    "\tsmudge = git-lfs smudge -- %f\n"
+                    "\tprocess = git-lfs filter-process\n"
+                    "\trequired = true\n",
+                    encoding="utf-8",
+                )
+                check(not (lfs_repo / ".git" / "lfs").exists(), "setup already had .git/lfs")
+                before = snapshot(lfs_repo)
+                code, out, err = invoke(
+                    mod,
+                    ["git-blob", sha, "a.bin"],
+                    lfs_repo,
+                    lfs_repo,
+                    env_extra={"HOME": str(home)},
+                )
+                after = snapshot(lfs_repo)
+                check(code == 0 and err == "", f"lfs {code} {err!r} {out[:200]!r}")
+                check(out.startswith(pointer), f"lfs bytes {out[:200]!r}")
+                check("LFS-tracked paths are shown as LFS pointer text" in out, out)
+                check("a.bin" in out, out)
+                check(not changed_paths(before, after), f"filesystem {changed_paths(before, after)}")
+                check(not (lfs_repo / ".git" / "lfs").exists(), "git-blob created .git/lfs")
+            finally:
+                remove_tree(lfs_repo)
+
+        suite.case("blob happy first and HEAD", happy)
+        suite.case("blob abbreviated sha", abbreviated)
+        suite.case("blob rejected COMMIT", rejected_commit)
+        suite.case("blob rejected PATH", rejected_path)
+        suite.case("blob refusals tree missing binary", refusals)
+        suite.case("blob --repo outside roots", repo_outside)
+        suite.case("blob unknown commit", unknown_commit)
+        suite.case("blob no textconv", no_textconv)
+        suite.case("blob truncation", truncation)
+        suite.case("blob help row", help_row)
+        suite.case("blob --repo inside", repo_inside)
+        suite.case("blob LFS pointer note", lfs_pointer_note)
+        suite.case("blob filter config refused", filters_refuse)
+    finally:
+        remove_tree(repo)
+        remove_tree(outside)
+        remove_tree(home)
+
+
 def init_repo(path):
     path.mkdir(parents=True, exist_ok=True)
     run_git(path, "init", "-q", "-b", "main")
@@ -2455,6 +2676,7 @@ def main():
     test_l(mod, suite)
     test_s(mod, suite)
     test_r(mod, suite)
+    test_blob(mod, suite)
     test_roots(mod, suite)
     print(f"Tally: {suite.passed} passed, {suite.failed} failed")
     return 0 if suite.failed == 0 and suite.passed > 0 else 1

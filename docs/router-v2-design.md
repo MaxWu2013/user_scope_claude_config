@@ -419,4 +419,4 @@ G-AUTOBG: the harness may run a launch in the background even without `run_in_ba
 
 Rollback: L1 set `"enabled": false` in the lane policy; L2 `opus-arbitration disable`; L3 revert the `router-v2-review-lane` merge and delete `agents/sonnet-pr-reviewer.md`; L4 restore from `backups/router-v2-20261210-review/`. `settings.json` is unchanged.
 
-Known limitations: `source/` is blocked until a safe-read blob read is approved (`git show` has no allowed route); the global G-AUTOBG worker leak is a separate follow-up; the spawn-mod TypeScript test cannot run outside the plugin harness.
+The supervisor builds optional `source/` by running `safe-read git-blob --repo <repo> <head_sha> <path>` for each changed file, writing the bytes under `source/<path>`, and listing it in `MANIFEST.sha256`. Truncated output must not be used as a source copy; skip that file and mention it in `meta.json` notes. Known limitations: the global G-AUTOBG worker leak is a separate follow-up; the spawn-mod TypeScript test cannot run outside the plugin harness.

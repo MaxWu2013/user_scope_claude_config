@@ -35,6 +35,9 @@ LIMIT_STDERR = "20 KB"
 LINE_MARK = " \u2026[line truncated]"
 
 _REV_RE = re.compile(r"^[A-Za-z0-9._/~^@{}-]+$")
+_BLOB_COMMIT_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_BLOB_OID_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+_BLOB_HEAD = 8000
 _BLAME_RE = re.compile(r"-?\d{1,9},-?\d{1,9}\Z")
 _FILTER_RE = r"^filter\..*\.(clean|smudge|process)$"
 # Exact (key, value) pairs. Anything else, in any scope, is refused.
@@ -57,6 +60,7 @@ HELP = """\
 | git-show REV [-- PATH\u2026] | git show | --repo <path> --stat --name-only |
 | git-log [-- PATH\u2026] | git log | --repo <path> -n <N>(1-200) --oneline -p |
 | git-blame PATH | git blame | --repo <path> -L a,b (ints) |
+| git-blob COMMIT PATH | git cat-file blob | --repo <path> |
 | rg [-e PATTERN]\u2026 | PATTERN [PATH\u2026] | rg --no-config | -n -i -l -w -F -C <n>(0-10) -g <glob> |
 | ls PATH | ls -la | \u2014 |
 | wc PATH | wc -l | \u2014 |
@@ -247,6 +251,26 @@ def _check_rev(rev: str) -> None:
         raise Reject("REV exceeds 200 characters")
     if _REV_RE.fullmatch(rev) is None:
         raise Reject(f"invalid REV: {rev}")
+
+
+def _check_blob_commit(commit: str) -> None:
+    if _BLOB_COMMIT_RE.fullmatch(commit) is None:
+        raise Reject(f"invalid COMMIT: {commit}")
+    _check_rev(commit)
+
+
+def _check_blob_path(path: str) -> None:
+    if path == "":
+        raise Reject("empty path")
+    if len(path) > 1024:
+        raise Reject("PATH exceeds 1024 characters")
+    if path.startswith("/") or path.startswith("-"):
+        raise Reject(f"invalid PATH: {path}")
+    if any(ch in path for ch in (":", "\0", "\n", "\\")):
+        raise Reject(f"invalid PATH: {path}")
+    for part in path.split("/"):
+        if part in (".", ".."):
+            raise Reject(f"invalid PATH: {path}")
 
 
 def _rev_ok(rev: str, cwd: str, roots: list[str]) -> None:
@@ -463,6 +487,21 @@ def _parse_git_log(rest: _Args, cwd: str, roots: list[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_git_blob(rest: _Args, cwd: str, roots: list[str]) -> tuple[str, ...]:
+    del cwd, roots
+    if not rest:
+        raise Reject("missing COMMIT")
+    commit = rest.next()
+    _check_blob_commit(commit)
+    if not rest:
+        raise Reject("missing PATH")
+    path = rest.next()
+    _check_blob_path(path)
+    if rest:
+        raise Reject(f"unexpected argument: {rest.next()}")
+    return (commit, path)
+
+
 def _parse_git_blame(rest: _Args, cwd: str, roots: list[str]) -> tuple[str, ...]:
     opts: list[str] = []
     paths: list[str] = []
@@ -584,6 +623,7 @@ def parse(argv: list[str]) -> Plan:
         ),
         "git-log": _parse_git_log,
         "git-blame": _parse_git_blame,
+        "git-blob": _parse_git_blob,
         "rg": _parse_rg,
         "ls": _parse_one_path,
         "wc": _parse_one_path,
@@ -1821,6 +1861,163 @@ def _history_lfs_paths(
     return scoped
 
 
+def _read_prefix(
+    argv: list[str], cwd: str, env: dict[str, str], limit: int,
+) -> tuple[str, int, bytes]:
+    """Read up to `limit` stdout bytes, then stop. status is ok, timeout, or error."""
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            shell=False,
+            cwd=cwd,
+            env=env,
+            bufsize=0,
+        )
+    except OSError:
+        return "error", 1, b""
+    assert proc.stdout is not None and proc.stderr is not None
+    out = bytearray()
+    err_read = 0
+    out_fd = proc.stdout.fileno()
+    err_fd = proc.stderr.fileno()
+    _nonblock(out_fd)
+    _nonblock(err_fd)
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "out")
+    sel.register(proc.stderr, selectors.EVENT_READ, "err")
+    deadline = time.monotonic() + TIMEOUT
+    status = "ok"
+    try:
+        while sel.get_map() and len(out) < limit:
+            now = time.monotonic()
+            if now >= deadline:
+                status = "timeout"
+                break
+            events = sel.select(timeout=deadline - now)
+            if not events:
+                status = "timeout"
+                break
+            for key, _mask in events:
+                if key.data == "out":
+                    if len(out) >= limit:
+                        continue
+                    chunk = _read_fd(key.fileobj.fileno(), min(8192, limit - len(out)))
+                else:
+                    chunk = _read_fd(key.fileobj.fileno(), 8192)
+                if chunk is None:
+                    continue
+                if chunk == b"":
+                    sel.unregister(key.fileobj)
+                    continue
+                if key.data == "err":
+                    err_read += len(chunk)
+                    if err_read > MAX_MACHINE_BYTES:
+                        status = "overflow"
+                        break
+                    continue
+                out.extend(chunk)
+                if len(out) >= limit:
+                    break
+            if status != "ok" or len(out) >= limit:
+                break
+        if status == "ok" and len(out) < limit and proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            try:
+                proc.wait(timeout=max(0.0, remaining))
+            except subprocess.TimeoutExpired:
+                status = "timeout"
+    finally:
+        sel.close()
+        if proc.poll() is None:
+            _kill(proc)
+        _close_pipes(proc)
+    if status != "ok":
+        return status, 1, b""
+    code = proc.returncode
+    if code is None or code < 0:
+        if len(out) >= limit:
+            return "ok", 0, bytes(out[:limit])
+        return "error", 1, b""
+    return "ok", code, bytes(out[:limit])
+
+
+def _reject_unknown_commit() -> Result:
+    return Result(2, "", "safe-read: rejected: unknown commit\n")
+
+
+def _run_git_blob(
+    exe: str,
+    plan: Plan,
+    env: dict[str, str],
+    overrides: tuple[str, ...],
+    lfs_paths: tuple[str, ...],
+) -> Result:
+    commit, path = plan.user_args
+    cwd = plan.cwd
+    peel = commit + "^{commit}"
+    parsed = _bounded_run(
+        _git_prefix(exe, overrides)
+        + ["rev-parse", "--verify", "--quiet", "--end-of-options", peel],
+        cwd,
+        env,
+    )
+    text = parsed.stdout
+    if (
+        parsed.code != 0
+        or parsed.notice
+        or text == ""
+        or not text.endswith("\n")
+        or "\n" in text[:-1]
+        or "\0" in text
+        or "[safe-read:" in text
+        or LINE_MARK in text
+        or _BLOB_OID_RE.fullmatch(text[:-1]) is None
+    ):
+        return _reject_unknown_commit()
+    oid = text[:-1]
+    spec = f"{oid}:{path}"
+    typed = _bounded_run(
+        _git_prefix(exe, overrides) + ["cat-file", "-t", spec],
+        cwd,
+        env,
+    )
+    kind_text = typed.stdout
+    if (
+        typed.notice
+        or "[safe-read:" in kind_text
+        or LINE_MARK in kind_text
+        or kind_text == ""
+        or not kind_text.endswith("\n")
+        or "\n" in kind_text[:-1]
+    ):
+        if typed.code != 0:
+            return _refused("path not found in commit")
+        return _refused("could not read git blob")
+    if typed.code != 0:
+        return _refused("path not found in commit")
+    kind = kind_text[:-1]
+    if kind != "blob":
+        return _refused(f"not a blob ({kind})")
+    blob_argv = _git_prefix(exe, overrides) + ["cat-file", "blob", spec]
+    status, code, prefix = _read_prefix(blob_argv, cwd, env, _BLOB_HEAD)
+    if status == "timeout":
+        return Result(4, "", "safe-read: timeout\n")
+    if status != "ok":
+        return _refused("could not read git blob")
+    if b"\0" in prefix:
+        return _refused("binary blob")
+    if code != 0 and len(prefix) < _BLOB_HEAD:
+        return _refused("could not read git blob")
+    result = _bounded_run(blob_argv, cwd, env)
+    if path in lfs_paths:
+        note = _POINTER_PREFIX + _fmt_paths([path]) + "]"
+        return Result(result.code, _append_note(result.stdout, note), result.stderr)
+    return result
+
+
 def run(plan: Plan) -> Result:
     if plan.sub == "help":
         return Result(0, HELP, "")
@@ -1848,6 +2045,8 @@ def run(plan: Plan) -> Result:
                 f"{_sanitize_lfs_path(rel)} is LFS-tracked; blame against the worktree "
                 "is unreliable with LFS filters disabled"
             )
+    if plan.sub == "git-blob":
+        return _run_git_blob(exe, plan, env, overrides, lfs_paths)
     note = ""
     argv = _command(exe, plan, overrides)
     if lfs_paths and side == "worktree" and plan.sub != "git-blame":
