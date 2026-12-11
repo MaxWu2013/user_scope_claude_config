@@ -1,3 +1,4 @@
+import fnmatch
 import json
 import os
 import re
@@ -6,6 +7,8 @@ import subprocess
 import sys
 from datetime import datetime
 from pathlib import PurePath
+
+# Hooks must run on Python 3.10 (Ubuntu 22.04 system python3) as well as 3.13+.
 
 # Union of the Flutter (pazzy-app) and web (H5_repo) lists. Only consulted for
 # files under docs/; everything else that isn't *.md / *.mdx is code anyway.
@@ -536,8 +539,72 @@ def registry(cls, proj):
     return patterns + extra
 
 
+def _glob_text(value):
+    """Path text as PurePath.full_match sees it (an empty path is '')."""
+    pp = PurePath(value)
+    return str(pp) if pp.parts else ""
+
+
+def _match_segments(path_segs, pat_segs):
+    """Memoized segment glob. `**` is zero or more whole segments."""
+    n = len(path_segs)
+    m = len(pat_segs)
+    memo = {}
+
+    def rec(i, j):
+        key = (i, j)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
+        if j == m:
+            result = i == n
+        elif pat_segs[j] == "**":
+            nj = j + 1
+            while nj < m and pat_segs[nj] == "**":
+                nj += 1
+            if nj == m:
+                # Trailing `/**` keeps the slash, so `dir/**` does not match `dir`.
+                # A pattern of only `**` matches any path, including empty.
+                result = True if j == 0 else i < n
+            else:
+                result = False
+                for k in range(i, n + 1):
+                    # `(?:.+/)?` cannot consume only empty segments (e.g. `/` of `/foo`).
+                    if k > i and "/".join(path_segs[i:k]) == "":
+                        continue
+                    if rec(k, nj):
+                        result = True
+                        break
+        elif i < n:
+            seg = path_segs[i]
+            pseg = pat_segs[j]
+            if pseg == "*" and seg == "":
+                result = False
+            elif fnmatch.fnmatchcase(seg, pseg):
+                result = rec(i + 1, j + 1)
+            else:
+                result = False
+        else:
+            result = False
+        memo[key] = result
+        return result
+
+    return rec(0, 0)
+
+
 def match(p, pattern):
-    return PurePath(p).full_match(pattern)
+    """Whole-path glob match. Same as PurePath.full_match; runs on Python 3.10.
+
+    Split on `/`. `**` matches zero or more segments. Other segments use
+    fnmatch.fnmatchcase, so `*` and `?` never cross `/`, matching is
+    case-sensitive, and `*` matches dotfiles. A relative pattern is not a
+    suffix match; leading `**/CLAUDE.md` matches a path ending in that name.
+    """
+    path = _glob_text(p)
+    pat = _glob_text(pattern)
+    path_segs = tuple(path.split("/") if path else ())
+    pat_segs = tuple(pat.split("/") if pat else ())
+    return _match_segments(path_segs, pat_segs)
 
 
 def _home_path_variants(path):

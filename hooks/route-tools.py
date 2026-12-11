@@ -30,6 +30,7 @@ import re
 import shlex
 import stat
 import time
+import traceback
 from types import SimpleNamespace
 
 # Inline copy of _runtime.is_cursor_runtime. Do not import _runtime or _paths
@@ -297,6 +298,21 @@ def _append_record(record):
     finally:
         os.close(fd)
     os.chmod(log_path, 0o600)
+
+
+def _log_hook_error(exc):
+    """Append one hook_error record (hook, exception, traceback tail). Never raises."""
+    try:
+        tail = "\n".join(traceback.format_exc().splitlines()[-16:])
+        _append_record({
+            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "class": "hook_error",
+            "hook": "route-tools",
+            "exception": "%s: %s" % (type(exc).__name__, exc),
+            "traceback": tail,
+        })
+    except Exception:
+        return
 
 
 def _capture_call_context(data, paths):
@@ -2013,7 +2029,8 @@ def main():
             under,
             is_runtime_log,
         )
-    except Exception:
+    except Exception as exc:
+        _log_hook_error(exc)
         return 0
 
     paths = SimpleNamespace(
@@ -2055,7 +2072,8 @@ def main():
         return decide(data, paths)
     except SystemExit:
         raise
-    except Exception:
+    except Exception as exc:
+        _log_hook_error(exc)
         return 0
 
 

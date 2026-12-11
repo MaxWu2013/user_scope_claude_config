@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import traceback
 
 sys.dont_write_bytecode = True
 from _agent_def import read_agent_definition
@@ -174,8 +175,10 @@ def build_delegate_message():
     return "".join(message)
 
 
-def deny():
+def deny(error=None):
     # Per call, not at import, so the CURSOR_RUN_PATH seam is visible.
+    if error:
+        print(error, file=sys.stderr)
     delegate = build_delegate_message()
     print(delegate, file=sys.stderr)
     return 2
@@ -187,23 +190,19 @@ def deny_headless():
     return 2
 
 
-def append_routing_log(tool, path, session_id, project):
-    """Append one skill_config record. Never raises."""
+def _routing_log_path():
+    return os.environ.get("ROUTING_LOG") or os.path.join(
+        os.path.expanduser("~"), ".claude", "logs", "routing.jsonl"
+    )
+
+
+def _append_routing_record(record):
+    """Append one JSON line to the routing log. Never raises."""
     try:
-        log_path = os.environ.get("ROUTING_LOG") or os.path.join(
-            os.path.expanduser("~"), ".claude", "logs", "routing.jsonl"
-        )
+        log_path = _routing_log_path()
         directory = os.path.dirname(log_path) or "."
         os.makedirs(directory, mode=0o700, exist_ok=True)
         os.chmod(directory, 0o700)
-        record = {
-            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "class": "skill_config",
-            "tool": tool,
-            "path": path,
-            "session_id": session_id if isinstance(session_id, str) else None,
-            "project": project,
-        }
         line = json.dumps(record, ensure_ascii=False) + "\n"
         fd = os.open(log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
         try:
@@ -213,6 +212,30 @@ def append_routing_log(tool, path, session_id, project):
         os.chmod(log_path, 0o600)
     except Exception:
         return
+
+
+def append_routing_log(tool, path, session_id, project):
+    """Append one skill_config record. Never raises."""
+    _append_routing_record({
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "class": "skill_config",
+        "tool": tool,
+        "path": path,
+        "session_id": session_id if isinstance(session_id, str) else None,
+        "project": project,
+    })
+
+
+def log_hook_error(exc):
+    """Append one hook_error record (hook, exception, traceback tail). Never raises."""
+    tail = "\n".join(traceback.format_exc().splitlines()[-16:])
+    _append_routing_record({
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "class": "hook_error",
+        "hook": "require-cursor-agent",
+        "exception": "%s: %s" % (type(exc).__name__, exc),
+        "traceback": tail,
+    })
 
 
 def ask(cls, path):
@@ -350,12 +373,17 @@ def decide(hook_input):
 def main():
     try:
         hook_input = sys.stdin.read()
-    except Exception:
-        return deny()
+    except Exception as exc:
+        return _fail_closed(exc)
     try:
         return decide(hook_input)
-    except Exception:
-        return deny()
+    except Exception as exc:
+        return _fail_closed(exc)
+
+
+def _fail_closed(exc):
+    log_hook_error(exc)
+    return deny("%s: %s" % (type(exc).__name__, exc))
 
 
 if __name__ == "__main__":
