@@ -97,7 +97,10 @@ def _remove(repo: str) -> None:
                 pass
         func(path)
 
-    shutil.rmtree(repo, onexc=onexc)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(repo, onexc=onexc)
+    else:
+        shutil.rmtree(repo, onerror=lambda f, p, ei: onexc(f, p, ei[1]))
 
 
 def main() -> int:
