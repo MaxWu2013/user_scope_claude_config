@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT))
 import _agent_model
 import _opus_arbitration as arb
 import _review_lane as lane
+import _review_lane_names as lane_names
 
 POLICY = ROOT / "data" / "opus-arbitration-policy.json"
 LANE_POLICY = ROOT / "data" / "opus-pr-review-policy.json"
@@ -380,6 +381,29 @@ def test_policy(suite):
             lane.load_lane_policy(str(path)) is not None,
             "",
         )
+
+        data = shipped_dict()
+        data["reviewer_agent_type"] = "opus-pr-reviewer\n"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        home_policy = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        home_policy.write_text(json.dumps(data), encoding="utf-8")
+        lane_names._cache = None
+        suite.check(
+            "L1",
+            "reviewer_agent_type with trailing newline is rejected by load_lane_policy",
+            lane.load_lane_policy(str(path)) is None,
+            "value=%r" % (data["reviewer_agent_type"],),
+        )
+        suite.check(
+            "L1",
+            "reviewer_agent_type with trailing newline falls back to defaults in reviewer_names",
+            lane_names.reviewer_names() == (
+                lane_names.DEFAULT_OPUS_REVIEWER,
+                lane_names.DEFAULT_SONNET_REVIEWER,
+            ),
+            "names=%s" % (lane_names.reviewer_names(),),
+        )
+        lane_names._cache = None
     finally:
         world.close()
 
@@ -1078,6 +1102,7 @@ def test_tx_guard(suite):
         world.close()
 
 
+AGENTS = ROOT.parent / "agents"
 REVIEWER_TOOLS = frozenset({"Read", "Grep", "Glob"})
 REVIEWER_NAME = "opus-pr-reviewer"
 SONNET_REVIEWER_NAME = "sonnet-pr-reviewer"
@@ -1503,6 +1528,44 @@ def test_reviewer_identity(suite):
             "deleted cwd with a relative project string does not raise",
             raised is None and status in ("ok", "invalid"),
             "raised=%s status=%s" % (raised, status),
+        )
+    finally:
+        world.close()
+
+
+def test_real_reviewer_definitions(suite):
+    world = World()
+    try:
+        dest = world.home / ".claude" / "agents"
+        dest.mkdir(parents=True, exist_ok=True)
+        for name in ("opus-pr-reviewer.md", "sonnet-pr-reviewer.md", "opus-judge.md"):
+            shutil.copy(AGENTS / name, dest / name)
+        payload = {"cwd": str(world.root / "project")}
+        (world.root / "project").mkdir()
+        opus_status = _agent_model.reviewer_definition_status(
+            REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        sonnet_status = _agent_model.sonnet_reviewer_definition_status(
+            SONNET_REVIEWER_NAME, REVIEWER_TOOLS, payload,
+        )
+        judge_status = _agent_model.judge_definition_status(payload, "opus-judge")
+        suite.check(
+            "REAL",
+            "real agents/opus-pr-reviewer.md passes reviewer_definition_status",
+            opus_status == "ok",
+            "status=%s" % opus_status,
+        )
+        suite.check(
+            "REAL",
+            "real agents/sonnet-pr-reviewer.md passes sonnet_reviewer_definition_status",
+            sonnet_status == "ok",
+            "status=%s" % sonnet_status,
+        )
+        suite.check(
+            "REAL",
+            "real agents/opus-judge.md still passes judge_definition_status",
+            judge_status == "ok",
+            "status=%s" % judge_status,
         )
     finally:
         world.close()
@@ -4840,6 +4903,7 @@ def main():
     test_concurrency(suite)
     test_tx_guard(suite)
     test_reviewer_identity(suite)
+    test_real_reviewer_definitions(suite)
     test_sweep(suite)
     test_cli_manifest_and_quota(suite)
     test_cli_invalid_manifests(suite)

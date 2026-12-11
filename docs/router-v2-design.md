@@ -402,3 +402,21 @@ On 2026-11-06 two allow-rules were removed from `~/.claude/settings.local.json` 
   - Cost from session-cost: planner $0.13, judge $0.04, main $0.25; `unarbitrated_opus_runs` 0.
   - This corrects the earlier expectation that a fresh PLAN_REQUEST would almost always get CONTINUE: the judge does escalate genuinely coupled planning.
 - Rollback: `git -C ~/.claude revert 49e7c0d`, then restart sessions.
+
+## PR review lane (router-v2-review-lane)
+
+Two tiers. `sonnet-pr-reviewer` is the routine, read-only reviewer (background, parallel, and as a Workflow worker). `opus-pr-reviewer` is the high-tier reviewer and is launched only through the review lane, with a REVIEW-GRANT header. Both have frontmatter tools `Read, Grep, Glob`. The CLI is `review-batch` (not `opus-review-batch`). Grants live in the lane tables.
+
+Policy: `hooks/data/opus-pr-review-policy.json`. Ships `enabled: false`. Approved limits: 4 PRs per batch, 2 batches per session, 4 reviews and 2 concurrent reviewers per session, 12 reviews per UTC day. Unattended values can only lower those.
+
+Lifecycle: supervisor writes an input bundle per PR (`meta.json`, `pr.diff`, `changed_files.txt`, optional `tests.txt` / `source/`) → `review-batch request --manifest <path>` → foreground `opus-judge` with the printed packet → `REVIEW_BATCH_APPROVED` text → one `opus-pr-reviewer` launch per granted item with the exact REVIEW-GRANT header → post-hook tracking (store `agentId`, check `resolvedModel`, SubagentStop / PostToolUseFailure / lease expiry) → batch close.
+
+Accounting: session and daily limits take precedence over the batch allowance. Foreground and background share one budget. A retry after launch costs a new grant. Unused expired grants are released; consumed units are not. Batch judge runs count against `max_batch_judgments_per_session` only. These are counts, not a cost guarantee.
+
+Deny codes: `REVIEW_LANE_OFF`, `REVIEW_SESSION_REQUIRED`, `REVIEW_SESSION_MISMATCH`, `REVIEW_MANIFEST_INVALID`, `REVIEW_BATCH_QUOTA`, `REVIEW_AGENT_MISMATCH`, `REVIEWER_SHADOWED`, `REVIEWER_DEFINITION_INVALID`, `REVIEW_MODEL_OVERRIDE_DENIED`, `REVIEW_GRANT_MISSING`, `REVIEW_SCOPE_MISMATCH`, `REVIEW_INPUT_CHANGED`, `REVIEW_CONCURRENCY_LIMIT`, `REVIEW_LANE_ERROR`. Guard: `OPUS_ROLE_TOOL_DENIED` (opus reviewer) and `REVIEWER_TOOL_DENIED` (sonnet reviewer).
+
+G-AUTOBG: the harness may run a launch in the background even without `run_in_background`. The lane treats every launch as possibly background (lease plus SubagentStop or expiry). The global G-AUTOBG worker leak is out of scope.
+
+Rollback: L1 set `"enabled": false` in the lane policy; L2 `opus-arbitration disable`; L3 revert the `router-v2-review-lane` merge and delete `agents/sonnet-pr-reviewer.md`; L4 restore from `backups/router-v2-20261210-review/`. `settings.json` is unchanged.
+
+Known limitations: `source/` is blocked until a safe-read blob read is approved (`git show` has no allowed route); the global G-AUTOBG worker leak is a separate follow-up; the spawn-mod TypeScript test cannot run outside the plugin harness.

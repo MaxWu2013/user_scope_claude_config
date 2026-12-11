@@ -50,3 +50,11 @@ If the hook replies ARBITRATION_PENDING, the judge is running in the background:
 A pending judge is not a failure.
 In strict mode, Opus subagents are denied; use sonnet or haiku.
 A request_id is correlation only, not permission. In unattended runs, record ARBITRATION_FAILED/STOP/QUOTA outcomes as unresolved and continue other safe steps.
+
+## PR reviews
+
+Small reviews: do them yourself.
+Routine or parallel reviews: `sonnet-pr-reviewer`, background allowed.
+High-risk PRs: build the input bundles, run `~/.claude/hooks/bin/review-batch request --manifest <path>`, launch `opus-judge` in the foreground with the printed packet reference, then launch `opus-pr-reviewer` once per granted item, with the exact REVIEW-GRANT header line.
+Never pass `model` to a reviewer. Never retry a denied lane launch with another agent.
+The lane is off unless the policy says `enabled: true`.

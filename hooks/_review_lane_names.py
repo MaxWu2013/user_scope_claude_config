@@ -11,7 +11,7 @@ import stat
 
 DEFAULT_OPUS_REVIEWER = "opus-pr-reviewer"
 DEFAULT_SONNET_REVIEWER = "sonnet-pr-reviewer"
-REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer$")
+REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer\Z")
 RESERVED_AGENT_TYPES = frozenset({
     "general-purpose",
     "Plan",
@@ -38,7 +38,7 @@ def _policy_path():
 
 def valid_reviewer_agent_type(name):
     """True when name matches the reviewer pattern and is not a reserved type."""
-    if not isinstance(name, str) or not REVIEWER_TYPE_RE.match(name):
+    if not isinstance(name, str) or not REVIEWER_TYPE_RE.fullmatch(name):
         return False
     if name in RESERVED_AGENT_TYPES:
         return False
