@@ -58,6 +58,21 @@ _BOOL_KEYS = (
     "allow_background",
 )
 _STR_KEYS = ("reviewer_agent_type", "sonnet_reviewer_agent_type")
+_REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer$")
+_RESERVED_AGENT_TYPES = frozenset({
+    "general-purpose",
+    "Plan",
+    "Explore",
+    "claude",
+    "statusline-setup",
+    "claude-code-guide",
+    "file-reader",
+    "file-writer",
+    "opus-judge",
+    "opus-planner",
+    "web-fetch",
+    "slack-sync",
+})
 _BATCH_EXPIRE_STATES = ("REQUESTED", "JUDGE_PENDING")
 _ITEM_TERMINAL = frozenset({
     "REJECTED",
@@ -190,6 +205,14 @@ def _load_lane_policy(path=None):
     return _validate_lane_policy(data)
 
 
+def _valid_reviewer_agent_type(name):
+    if not isinstance(name, str) or not _REVIEWER_TYPE_RE.match(name):
+        return False
+    if name in _RESERVED_AGENT_TYPES:
+        return False
+    return True
+
+
 def _validate_lane_policy(data):
     if not isinstance(data, dict):
         return None
@@ -205,6 +228,10 @@ def _validate_lane_policy(data):
         value = data.get(key)
         if not isinstance(value, str) or value == "":
             return None
+        if not _valid_reviewer_agent_type(value):
+            return None
+    if data["reviewer_agent_type"] == data["sonnet_reviewer_agent_type"]:
+        return None
     models = data.get("accepted_opus_models")
     if not isinstance(models, list) or not models:
         return None

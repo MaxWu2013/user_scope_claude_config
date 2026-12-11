@@ -320,6 +320,66 @@ def test_policy(suite):
             defaulted is not None and defaulted.get("enabled") is False,
             "enabled=%s" % (None if defaulted is None else defaulted.get("enabled")),
         )
+
+        data = shipped_dict()
+        data["reviewer_agent_type"] = "general-purpose"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "K7",
+            "reviewer_agent_type general-purpose returns None",
+            lane.load_lane_policy(str(path)) is None,
+            "",
+        )
+
+        data = shipped_dict()
+        data["sonnet_reviewer_agent_type"] = "general-purpose"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "K7",
+            "sonnet_reviewer_agent_type general-purpose returns None",
+            lane.load_lane_policy(str(path)) is None,
+            "",
+        )
+
+        for label, value in (
+            ("no-pr-suffix", "custom-opus-reviewer"),
+            ("uppercase", "Opus-pr-reviewer"),
+            ("leading-hyphen", "-opus-pr-reviewer"),
+            ("too-long", "a" + "b" * 63 + "-pr-reviewer"),
+            ("reserved-plan", "Plan"),
+            ("reserved-opus-judge", "opus-judge"),
+        ):
+            data = shipped_dict()
+            data["reviewer_agent_type"] = value
+            path.write_text(json.dumps(data), encoding="utf-8")
+            suite.check(
+                "K7",
+                "reviewer_agent_type %s returns None" % label,
+                lane.load_lane_policy(str(path)) is None,
+                "value=%r" % (value,),
+            )
+
+        data = shipped_dict()
+        data["reviewer_agent_type"] = "opus-pr-reviewer"
+        data["sonnet_reviewer_agent_type"] = "opus-pr-reviewer"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "K7",
+            "equal reviewer and sonnet reviewer names return None",
+            lane.load_lane_policy(str(path)) is None,
+            "",
+        )
+
+        data = shipped_dict()
+        data["reviewer_agent_type"] = "custom-opus-pr-reviewer"
+        data["sonnet_reviewer_agent_type"] = "custom-sonnet-pr-reviewer"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        suite.check(
+            "K7",
+            "matching custom *-pr-reviewer names still load",
+            lane.load_lane_policy(str(path)) is not None,
+            "",
+        )
     finally:
         world.close()
 
@@ -3850,14 +3910,61 @@ def test_gate_launch(suite):
         )
         install_test_reviewer(world)
 
+        old_switch = arb.read_switch
+
+        def boom_switch():
+            raise RuntimeError("switch exploded")
+
+        arb.read_switch = boom_switch
+        try:
+            for model_name in ("sonnet", "opus"):
+                install_test_reviewer(world, model=model_name)
+                proc = run_gate_inprocess(gate, reviewer_payload(
+                    project, "sess-k1b-" + model_name,
+                    "REVIEW-GRANT placeholder",
+                    "tu-k1b-" + model_name,
+                ))
+                kind, reason = verdict(proc)
+                suite.check(
+                    "K1b",
+                    "lane_active internal except with model %s is REVIEW_LANE_ERROR" % model_name,
+                    kind == "deny" and reason.startswith("REVIEW_LANE_ERROR"),
+                    "kind=%s reason=%s" % (kind, reason),
+                )
+        finally:
+            arb.read_switch = old_switch
+
+        disable_lane(world)
+        install_test_reviewer(world, model="sonnet")
+        kind_off_s, reason_off_s = verdict(run_gate(reviewer_payload(
+            project, "sess-k1b-off-s", "REVIEW-GRANT placeholder", "tu-k1b-off-s",
+        )))
+        install_test_reviewer(world)
+        kind_off_o, reason_off_o = verdict(run_gate(reviewer_payload(
+            project, "sess-k1b-off-o", "REVIEW-GRANT placeholder", "tu-k1b-off-o",
+            background=True,
+        )))
+        suite.check(
+            "K1b",
+            "lane disabled falls through to the global result",
+            kind_off_s == "allow"
+            and kind_off_o == "deny"
+            and reason_off_o.startswith("OPUS_BACKGROUND_DENIED"),
+            "sonnet=%s/%s opus-bg=%s/%s" % (
+                kind_off_s, reason_off_s, kind_off_o, reason_off_o,
+            ),
+        )
+        enable_lane(world)
+        install_test_reviewer(world)
+
         k2_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
         k2_data = json.loads(k2_path.read_text(encoding="utf-8"))
         k2_data["enabled"] = True
-        k2_data["reviewer_agent_type"] = "custom-opus-reviewer"
+        k2_data["reviewer_agent_type"] = "custom-opus-pr-reviewer"
         k2_path.write_text(json.dumps(k2_data), encoding="utf-8")
         kind, reason = verdict(run_gate(reviewer_payload(
             project, "sess-k2", "plain review no header", "tu-k2",
-            subagent="custom-opus-reviewer",
+            subagent="custom-opus-pr-reviewer",
         )))
         suite.check(
             "K2",
@@ -3865,6 +3972,40 @@ def test_gate_launch(suite):
             kind == "deny" and reason.startswith("REVIEW_GRANT_MISSING"),
             "kind=%s reason=%s" % (kind, reason),
         )
+
+        k7_path = world.home / ".claude" / "hooks" / "data" / "opus-pr-review-policy.json"
+        k7_data = json.loads(k7_path.read_text(encoding="utf-8"))
+        k7_data["enabled"] = True
+        k7_data["reviewer_agent_type"] = "general-purpose"
+        k7_path.write_text(json.dumps(k7_data), encoding="utf-8")
+        suite.check(
+            "K7",
+            "policy with reviewer_agent_type general-purpose loads as None",
+            lane.load_lane_policy() is None,
+            "",
+        )
+        original_load_k7 = lane.load_lane_policy
+
+        def _raise_load_k7(*_args, **_kwargs):
+            raise RuntimeError("load_lane_policy should not run for general-purpose")
+
+        lane.load_lane_policy = _raise_load_k7
+        try:
+            proc = run_gate_inprocess(gate, reviewer_payload(
+                project, "sess-k7-gp", "hello", "tu-k7-gp",
+                subagent="general-purpose",
+                model="haiku",
+            ))
+        finally:
+            lane.load_lane_policy = original_load_k7
+        kind, reason = verdict(proc)
+        suite.check(
+            "K7",
+            "ordinary general-purpose calls never enter the lane block",
+            kind == "allow",
+            "kind=%s reason=%s" % (kind, reason),
+        )
+
         reset_enabled_lane(world)
         set_lane_limits(
             world,

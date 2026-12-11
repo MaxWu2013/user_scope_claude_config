@@ -9,6 +9,7 @@ error denies only when Opus is still possible.
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -79,6 +80,7 @@ def _deny_agent(data, reason):
 
 
 _LANE_REVIEWER_DEFAULT = "opus-pr-reviewer"
+_LANE_REVIEWER_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}-pr-reviewer$")
 _lane_reviewer_cache = None
 
 
@@ -87,6 +89,7 @@ def _cached_lane_reviewer_type():
 
     Falls back to the hard-coded default. Used only for maybe_lane; the lane
     block still loads policy through _review_lane when maybe_lane is true.
+    Names that do not match the reviewer pattern are ignored (default used).
     """
     global _lane_reviewer_cache
     default = _LANE_REVIEWER_DEFAULT
@@ -105,7 +108,9 @@ def _cached_lane_reviewer_type():
         if isinstance(data, dict):
             raw = data.get("reviewer_agent_type")
             if isinstance(raw, str) and raw.strip():
-                name = raw.strip()
+                candidate = raw.strip()
+                if _LANE_REVIEWER_TYPE_RE.match(candidate):
+                    name = candidate
         _lane_reviewer_cache = (key, name)
         return name
     except Exception:
@@ -600,6 +605,7 @@ def _agent(data, proved):
                         )
                     except Exception:
                         pass
+                    return _deny_agent(data, "REVIEW_LANE_ERROR")
                 elif active:
                     lane_handles = True
         except Exception:
