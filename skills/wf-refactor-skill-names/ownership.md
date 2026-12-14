@@ -34,9 +34,9 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/wf-refactor-skill-composition
 - ~/.claude/skills/tl-route-run-state
 - ~/.claude/skills/kn-skill-subagent-composition
+- ~/.claude/skills/or-host-chat-room
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-sweep-pending-actions
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-sync-slack-channels
-- ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-open-prd-review-room
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-write-self-testing-guide
 - ~/workplace/OlaChat/Partying_server_repos/.claude/skills/tl-list-multidev-deployments
 - ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-post-contract-comment
