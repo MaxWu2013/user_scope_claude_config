@@ -2,14 +2,14 @@
 # Close the room: announce, stop daemons, remove clean worktrees, archive the transcript.
 # Peer Claude windows are left alone unless --close-windows is passed.
 # Usage: close_room.sh --room ROOM [--close-windows] [--keep-worktrees] [--message TEXT]
-#                    [--announce-close] [--leave-only]
+#                    [--announce-close] [--leave-only] [--no-vault-log]
 set -uo pipefail   # deliberately NOT -e: a partial close beats no close
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 . "$SKILL_DIR/scripts/_lib.sh"
 
-ROOM=""; CLOSE_WINDOWS=0; KEEP_WORKTREES=0
+ROOM=""; CLOSE_WINDOWS=0; KEEP_WORKTREES=0; NO_VAULT_LOG=0
 MSG="房间关闭：本轮会议结束，感谢各位。请停止 daemon 并退出。"
 MSG_SET=0; ANNOUNCE=""
 while [ $# -gt 0 ]; do
@@ -20,6 +20,7 @@ while [ $# -gt 0 ]; do
     --keep-worktrees) KEEP_WORKTREES=1; shift;;
     --announce-close) ANNOUNCE=close; shift;;
     --leave-only)     ANNOUNCE=leave; shift;;
+    --no-vault-log)   NO_VAULT_LOG=1; shift;;
     -h|--help) sed -n '2,6p' "$0"; exit 0;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -166,6 +167,74 @@ else
   TRANSCRIPT="$ARCHIVE"
 fi
 
+# Note-started rooms: copy the transcript next to the configuration note.
+# Ad-hoc rooms leave it in /tmp. A save-log failure must not stop the close.
+VAULT_LOG_MSG="VAULT_LOG=none (ad-hoc room; transcript stays in /tmp)"
+if [ "$NO_VAULT_LOG" = 1 ]; then
+  VAULT_LOG_MSG="VAULT_LOG=skipped (--no-vault-log)"
+else
+  CFG_JSON=""
+  if [ -f "$STATE/config-json-path" ]; then
+    CFG_JSON="$(cat "$STATE/config-json-path" 2>/dev/null || true)"
+  fi
+  if [ -z "$CFG_JSON" ] || [ ! -f "$CFG_JSON" ]; then
+    HOME_CFG="$(chat_room_home)/${ROOM}.config.json"
+    if [ -f "$HOME_CFG" ]; then
+      CFG_JSON="$HOME_CFG"
+    elif [ -f "$STATE/config.json" ]; then
+      CFG_JSON="$STATE/config.json"
+    elif [ -f "$STATE/config-meta.json" ]; then
+      CFG_JSON="$STATE/config-meta.json"
+    else
+      CFG_JSON=""
+    fi
+  fi
+  NOTE=""
+  if [ -n "$CFG_JSON" ] && [ -f "$CFG_JSON" ]; then
+    NOTE="$(python3 -I -c '
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import meeting_config as mc
+p = Path(sys.argv[2]).expanduser()
+if not p.is_file():
+    raise SystemExit(0)
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(data, dict):
+    raise SystemExit(0)
+src = mc.usable_source_path(data.get("source"), mc.vault_root())
+if src is None or mc.is_template_note(src):
+    raise SystemExit(0)
+sys.stdout.write(str(src) + "\n")
+' "$SKILL_DIR/scripts" "$CFG_JSON" 2>/dev/null || true)"
+  fi
+  if [ -n "$NOTE" ] && [ -f "$NOTE" ]; then
+    SAVE_ERR="$STATE/save-log.err"
+    SAVE_OUT="$(python3 -I "$SKILL_DIR/scripts/meeting_config.py" save-log \
+      --config "$NOTE" --room "$ROOM" --transcript "$TRANSCRIPT" \
+      2>"$SAVE_ERR")"
+    SAVE_RC=$?
+    if [ "$SAVE_RC" -eq 0 ]; then
+      REL="$(printf '%s\n' "$SAVE_OUT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("path",""))' 2>/dev/null || true)"
+      if [ -n "$REL" ]; then
+        VAULT_LOG_MSG="VAULT_LOG=$REL"
+      else
+        VAULT_LOG_MSG="VAULT_LOG=unknown"
+      fi
+    else
+      echo "WARN: save-log failed (exit $SAVE_RC)"
+      if [ -s "$SAVE_ERR" ]; then
+        cat "$SAVE_ERR"
+      fi
+      VAULT_LOG_MSG="VAULT_LOG=none (save-log failed)"
+    fi
+    rm -f "$SAVE_ERR"
+  fi
+fi
+
 echo
 echo "--- socket sweep ---"
 LIVE="$(real-a2a list 2>/dev/null | grep running || true)"
@@ -195,3 +264,4 @@ else
   echo "done. state kept at $STATE"
 fi
 echo "TRANSCRIPT=$TRANSCRIPT"
+echo "$VAULT_LOG_MSG"

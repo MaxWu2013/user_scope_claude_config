@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Meeting configuration notes: list templates, render, parse, record minutes.
+"""Meeting configuration notes: list templates, render, parse, save-config, record minutes, save-log.
 
 Python 3 standard library only. Run with python3 -I.
-On user-facing parse/record failures print a clear message to stderr and exit 2.
+On user-facing parse/record/save-log failures print a clear message to stderr and exit 2.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ ATTENDEE_HEADING_RE = re.compile(
 )
 SECTION_NUM_RE = re.compile(r"^(\d+)\b")
 OPTIONAL_VALUE_RE = re.compile(r"^\(?optional\)?$", re.I)
+DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-")
+RESERVED_NOTE_RE = re.compile(r"^(template|example)\b", re.I)
 
 TRUE_VALUES = frozenset({"yes", "true", "on", "1", "y"})
 MINUTE_KEYS = ("agenda", "discussion", "decisions", "action_items", "conclusion")
@@ -118,6 +120,121 @@ def slugify(name: str) -> str:
     if not slug:
         raise AppError(f"empty slug from {name!r}")
     return slug
+
+
+def without_date_prefix(name: str) -> tuple[str, bool]:
+    """Strip a leading YYYY-MM-DD- from a name. Date stays in note content."""
+    stripped = DATE_PREFIX_RE.sub("", name, count=1)
+    return stripped, stripped != name
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}, text
+    meta: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        value = raw.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        meta[key.strip()] = value
+    return meta, text[match.end() :]
+
+
+def parse_frontmatter_list(value: str | None) -> list[str]:
+    if not value:
+        return []
+    text = value.strip()
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        return [
+            item.strip().strip("'\"") for item in inner.split(",") if item.strip()
+        ]
+    return [text]
+
+
+def format_frontmatter_list(items: list[str]) -> str:
+    return "[" + ", ".join(items) + "]"
+
+
+def today_local() -> str:
+    return datetime.date.today().isoformat()
+
+
+def first_clause(text: str, max_len: int = 60) -> str:
+    """First clause of text, at most max_len, cut at a word boundary.
+
+    Stops at the first ':', '(', ',', '.', or ' — '.
+    """
+    stripped = " ".join(text.split())
+    if not stripped:
+        return ""
+    cut = len(stripped)
+    for i, ch in enumerate(stripped):
+        if ch in ":(,.":
+            cut = i
+            break
+    em = stripped.find(" — ")
+    if em != -1 and em < cut:
+        cut = em
+    clause = stripped[:cut].strip()
+    if not clause:
+        clause = stripped
+    if len(clause) <= max_len:
+        return clause
+    truncated = clause[:max_len]
+    sp = truncated.rfind(" ")
+    if sp > 0:
+        truncated = truncated[:sp]
+    return truncated.strip()
+
+
+def adhoc_meeting_type(text: str) -> str:
+    """pr-review / prd-review / discussion from an ad-hoc topic or objective."""
+    t = text.lower()
+    prd_review = bool(
+        re.search(r"\bprd\s+review\b", t)
+        or re.search(r"\breview(?:ing)?(?:\s+\w+){0,6}\s+prd\b", t)
+    )
+    pr_review = bool(re.search(r"\breview\b", t)) and (
+        bool(re.search(r"\bpull\s+request\b", t))
+        or bool(re.search(r"\bpr\s*#", t))
+        or bool(re.search(r"\bpr\b", t))
+    )
+    if pr_review:
+        return "pr-review"
+    if prd_review:
+        return "prd-review"
+    return "discussion"
+
+
+def meeting_kind_from_template(filename: str) -> str:
+    stem = Path(filename).name
+    if stem.lower().endswith(".md"):
+        stem = stem[:-3]
+    stem = re.sub(r"^template\s*[—–-]+\s*", "", stem, flags=re.I)
+    stem = re.sub(r"\s+meeting\s*$", "", stem, flags=re.I)
+    return slugify(stem)
+
+
+def write_text_atomic(target: Path, text: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(target)
+
+
+def vault_relative_path(path: Path, vault: Path) -> str:
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(vault.resolve()).as_posix()
+    except ValueError:
+        return str(resolved)
 
 
 def slugify_role(name: str, max_len: int = 12) -> str:
@@ -600,27 +717,60 @@ def cmd_render(
     force: bool,
     dry_run: bool,
     set_pairs: list[str] | None = None,
+    feature: str | None = None,
+    meeting: str | None = None,
 ) -> dict[str, Any]:
     src = resolve_template(vault, template_query)
     values = load_values(values_path)
     values.update(values_from_sets(set_pairs))
-    text = replace_placeholders(src.read_text(encoding="utf-8"), values)
-    if not name.lower().endswith(".md"):
-        filename = name + ".md"
+    rendered = replace_placeholders(src.read_text(encoding="utf-8"), values)
+    feature_raw = (feature or "").strip()
+    if not feature_raw:
+        raise AppError("empty --feature")
+    feature_slug = slugify(feature_raw)
+    feature_slug, _feat_stripped = without_date_prefix(feature_slug)
+    if not feature_slug:
+        raise AppError(f"empty slug from {feature_raw!r}")
+    if meeting and meeting.strip():
+        meeting_slug = slugify(meeting.strip())
     else:
-        filename = name
+        meeting_slug = meeting_kind_from_template(src.name)
+    meeting_slug, _stripped = without_date_prefix(meeting_slug)
+    if not meeting_slug:
+        raise AppError(f"empty slug from {meeting!r}")
+    _old_meta, body = parse_frontmatter(rendered)
+    body = body.lstrip("\n")
+    title = (name or "").strip()
+    if title.lower().endswith(".md"):
+        title = title[:-3]
+    if title:
+        lines = body.splitlines(keepends=True)
+        if (
+            lines
+            and HEADING_RE.match(lines[0].rstrip("\r\n"))
+            and lines[0].lstrip().startswith("# ")
+        ):
+            rest = "".join(lines[1:]).lstrip("\n")
+            body = f"# {title}\n\n" + rest
+        else:
+            body = f"# {title}\n\n" + body
+    created = today_local()
+    text = new_meeting_frontmatter(
+        feature_slug, meeting_slug, src.name, created, []
+    )
+    text += "\n" + body if body else "\n"
+    if not text.endswith("\n"):
+        text += "\n"
     folder = meeting_config_dir(vault)
-    target = (folder / filename).resolve()
-    if not is_within(target, folder) or target == folder.resolve():
+    cfg_root = folder.resolve()
+    target = (cfg_root / feature_slug / f"{meeting_slug}.md").resolve()
+    if not is_within(target, cfg_root) or target == cfg_root:
         raise AppError(f"refusing to write outside MeetingConfiguration: {target}")
     if target.exists() and not force:
         raise AppError(f"target exists: {target}. Pass --force to overwrite.")
     written = False
     if not dry_run:
-        folder.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(target)
+        write_text_atomic(target, text)
         written = True
     rel = target.relative_to(vault.resolve()).as_posix()
     return {
@@ -636,6 +786,7 @@ def cmd_adhoc(
     host_spec: str,
     attendee_specs: list[str] | None,
     rules: str | None,
+    feature: str | None = None,
 ) -> dict[str, Any]:
     topic_text = (topic or "").strip()
     if not topic_text:
@@ -648,8 +799,9 @@ def cmd_adhoc(
         rules_text = DEFAULT_ADHOC_RULES
     else:
         rules_text = str(rules).strip() + "\n"
+    feature_text = (feature or "").strip() or topic_text
     return {
-        "feature": topic_text,
+        "feature": feature_text,
         "objective": topic_text,
         "sprint": "",
         "date": "",
@@ -905,6 +1057,558 @@ def append_transcript_section(text: str, transcript: str) -> str:
     return body + f"\n## Transcript\n\n[`{path}`]({path})\n"
 
 
+def first_sentence(text: str, max_len: int = 80) -> str:
+    stripped = text.strip()
+    if not stripped:
+        return ""
+    end = len(stripped)
+    for i, ch in enumerate(stripped):
+        if ch in ".!?":
+            end = i + 1
+            break
+    sentence = stripped[:end].strip()
+    if len(sentence) > max_len:
+        return sentence[:max_len]
+    return sentence
+
+
+def feature_title(data: dict[str, Any]) -> str:
+    feature = str(data.get("feature") or "").strip()
+    if feature:
+        return feature
+    return first_sentence(str(data.get("objective") or ""))
+
+
+def resolve_feature_slug(data: dict[str, Any], feature_arg: str | None) -> str:
+    explicit = (feature_arg or "").strip()
+    if explicit:
+        raw = explicit
+    else:
+        derived = str(data.get("feature") or "").strip()
+        if not derived:
+            derived = str(data.get("objective") or "").strip()
+        raw = first_clause(derived)
+    if not raw:
+        raise AppError(
+            "empty feature: pass --feature or set JSON feature/objective"
+        )
+    slug = slugify(raw)
+    slug, _stripped = without_date_prefix(slug)
+    if not slug:
+        raise AppError(f"empty slug from {raw!r}")
+    return slug
+
+
+def resolve_template_label(
+    data: dict[str, Any], template_file: str | None = None
+) -> str:
+    if template_file:
+        return template_file
+    source = data.get("source")
+    if source and str(source) not in {"<stdin>", "None"}:
+        src = Path(str(source)).expanduser()
+        if src.is_file():
+            meta, _body = parse_frontmatter(src.read_text(encoding="utf-8"))
+            tmpl = (meta.get("template") or "").strip()
+            if tmpl:
+                return tmpl
+    return "adhoc"
+
+
+def resolve_meeting_slug(
+    data: dict[str, Any],
+    meeting_arg: str | None,
+    *,
+    template_name: str | None = None,
+) -> str:
+    slug: str | None = None
+    if meeting_arg and meeting_arg.strip():
+        slug = slugify(meeting_arg.strip())
+    else:
+        tmpl = template_name if template_name is not None else None
+        if tmpl is None:
+            tmpl = resolve_template_label(data)
+        if tmpl and tmpl != "adhoc":
+            slug = meeting_kind_from_template(tmpl)
+        else:
+            source = data.get("source")
+            if source and str(source) not in {"<stdin>", "None"}:
+                src = Path(str(source)).expanduser()
+                if src.is_file():
+                    meta, _body = parse_frontmatter(
+                        src.read_text(encoding="utf-8")
+                    )
+                    if (meta.get("meeting") or "").strip():
+                        slug = slugify(meta["meeting"].strip())
+                    elif (meta.get("template") or "").strip() not in {"", "adhoc"}:
+                        slug = meeting_kind_from_template(meta["template"])
+            if slug is None:
+                topic = str(data.get("objective") or data.get("feature") or "")
+                slug = adhoc_meeting_type(topic)
+    slug, _stripped = without_date_prefix(slug)
+    if not slug:
+        raise AppError("empty slug from meeting name")
+    return slug
+
+
+def new_meeting_frontmatter(
+    feature_slug: str,
+    meeting_slug: str,
+    template: str,
+    created: str,
+    rooms: list[str],
+) -> str:
+    tmpl = template.replace('"', '\\"')
+    return (
+        "---\n"
+        "type: meeting-configuration\n"
+        f"feature: {feature_slug}\n"
+        f"meeting: {meeting_slug}\n"
+        f'template: "{tmpl}"\n'
+        "status: active\n"
+        f"created: {created}\n"
+        f"rooms: {format_frontmatter_list(rooms)}\n"
+        f"tags: [meeting-configuration, {meeting_slug}]\n"
+        "---\n"
+    )
+
+
+def new_record_frontmatter(
+    feature_slug: str,
+    meeting_slug: str,
+    room: str,
+    config_rel: str,
+    created: str,
+) -> str:
+    cfg = config_rel.replace('"', '\\"')
+    return (
+        "---\n"
+        "type: meeting-record\n"
+        f"feature: {feature_slug}\n"
+        f"meeting: {meeting_slug}\n"
+        f"room: {room}\n"
+        f'config: "{cfg}"\n'
+        f"created: {created}\n"
+        f"tags: [meeting-record, {meeting_slug}]\n"
+        "---\n"
+    )
+
+
+def new_log_frontmatter(room: str, config_rel: str, created: str) -> str:
+    cfg = config_rel.replace('"', '\\"')
+    return (
+        "---\n"
+        "type: meeting-log\n"
+        f"room: {room}\n"
+        f'config: "{cfg}"\n'
+        f"created: {created}\n"
+        "tags: [meeting-log]\n"
+        "---\n"
+    )
+
+
+def longest_backtick_run(text: str) -> int:
+    longest = 0
+    run = 0
+    for ch in text:
+        if ch == "`":
+            run += 1
+            if run > longest:
+                longest = run
+        else:
+            run = 0
+    return longest
+
+
+def code_fence_for(text: str) -> str:
+    """Opening/closing fence longer than any backtick run in text (CommonMark)."""
+    return "`" * max(3, longest_backtick_run(text) + 1)
+
+
+def person_signature(person: dict[str, Any]) -> tuple[Any, ...]:
+    ws = str(person.get("workspace") or "").strip()
+    if ws:
+        ws = str(Path(ws).expanduser())
+    branches = person.get("branches") or []
+    if isinstance(branches, str):
+        items = parse_branches(branches)
+    else:
+        items = [str(b).strip() for b in branches if str(b).strip()]
+    return (
+        str(person.get("name") or "").strip(),
+        ws,
+        tuple(items),
+        str(person.get("kind") or "").strip(),
+    )
+
+
+def config_participants_equal(
+    existing: dict[str, Any], room_data: dict[str, Any]
+) -> bool:
+    host_a = existing.get("host")
+    host_b = room_data.get("host")
+    if not isinstance(host_a, dict) or not isinstance(host_b, dict):
+        return False
+    atts_a = existing.get("attendees") or []
+    atts_b = room_data.get("attendees") or []
+    if not isinstance(atts_a, list) or not isinstance(atts_b, list):
+        return False
+    if person_signature(host_a) != person_signature(host_b):
+        return False
+    if len(atts_a) != len(atts_b):
+        return False
+    for a, b in zip(atts_a, atts_b):
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            return False
+        if person_signature(a) != person_signature(b):
+            return False
+    rules_a = str(existing.get("rules") or "").strip()
+    rules_b = str(room_data.get("rules") or "").strip()
+    return rules_a == rules_b
+
+
+def upsert_frontmatter_rooms(text: str, rooms: list[str]) -> str:
+    line = f"rooms: {format_frontmatter_list(rooms)}"
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return text
+    fm = match.group(1)
+    if re.search(r"^rooms:", fm, re.M):
+        fm = re.sub(r"^rooms:[ \t]*.*$", line, fm, count=1, flags=re.M)
+        if not fm.endswith("\n"):
+            fm += "\n"
+    else:
+        if not fm.endswith("\n"):
+            fm += "\n"
+        fm += line + "\n"
+    rest = text[match.end() :]
+    if rest.startswith("\n"):
+        rest = rest[1:]
+    return f"---\n{fm}---\n" + rest
+
+
+def is_template_note(path: Path) -> bool:
+    return bool(re.match(r"^template\b", path.name, re.I))
+
+
+def usable_source_path(source_raw: Any, vault: Path) -> Path | None:
+    """Existing file inside the current vault, else None (ignore stale source)."""
+    if not source_raw or str(source_raw) in {"<stdin>", "None"}:
+        return None
+    src = Path(str(source_raw)).expanduser()
+    if not src.is_file():
+        return None
+    if not is_within(src, vault):
+        return None
+    return src
+
+
+def is_pattern_config(path: Path, vault: Path) -> bool:
+    root = meeting_config_dir(vault).resolve()
+    resolved = path.resolve()
+    if not is_within(resolved, root) or resolved == root:
+        return False
+    try:
+        rel = resolved.relative_to(root)
+    except ValueError:
+        return False
+    if len(rel.parts) != 2:
+        return False
+    feature_dir, filename = rel.parts
+    if not filename.lower().endswith(".md"):
+        return False
+    if RESERVED_NOTE_RE.match(filename) or RESERVED_NOTE_RE.match(feature_dir):
+        return False
+    return True
+
+
+def pick_config_target(
+    folder: Path,
+    meeting_slug: str,
+    data: dict[str, Any],
+    force: bool,
+) -> tuple[Path, str]:
+    """Return (path, 'write'|'reuse')."""
+    base = folder / f"{meeting_slug}.md"
+    if force:
+        return base, "write"
+    n = 1
+    while True:
+        if n == 1:
+            cand = base
+        else:
+            cand = folder / f"{meeting_slug}-{n}.md"
+        if not cand.exists():
+            return cand, "write"
+        try:
+            existing = parse_configuration(cand.read_text(encoding="utf-8"))
+        except AppError:
+            n += 1
+            continue
+        if config_participants_equal(existing, data):
+            return cand, "reuse"
+        n += 1
+
+
+def home_relative_workspace(workspace: str) -> str:
+    """Write $HOME as ~ so notes stay portable. Leave paths outside $HOME as-is."""
+    text = workspace.strip()
+    if not text or text == "~" or text.startswith("~/"):
+        return text
+    home = str(Path.home())
+    if text == home:
+        return "~"
+    prefix = home.rstrip(os.sep) + os.sep
+    if text.startswith(prefix):
+        return "~/" + text[len(prefix) :].replace(os.sep, "/")
+    return text
+
+
+def format_branches_list(branches: Any) -> str:
+    if not branches:
+        return "[]"
+    if isinstance(branches, str):
+        items = parse_branches(branches)
+    else:
+        items = [str(b).strip() for b in branches if str(b).strip()]
+    return "[" + ", ".join(items) + "]"
+
+
+def format_person_section(heading: str, person: dict[str, Any]) -> str:
+    name = str(person.get("name") or "").strip()
+    ws = home_relative_workspace(str(person.get("workspace") or ""))
+    branches = format_branches_list(person.get("branches"))
+    resp = str(person.get("responsibility") or "").strip()
+    if not resp:
+        resp = "(Optional)"
+    return (
+        f"### {heading} — {name}\n"
+        "\n"
+        f"- **Workspace:** `{ws}`\n"
+        "\n"
+        f"- **Branches:** {branches}\n"
+        "\n"
+        f"- **Responsibility:** {resp}\n"
+        "\n"
+    )
+
+
+def render_save_note(
+    data: dict[str, Any],
+    room: str,
+    name: str | None,
+    feature_slug: str,
+    meeting_slug: str,
+    template: str,
+    created: str,
+    rooms: list[str],
+) -> str:
+    title = (name or "").strip() or feature_title(data) or room
+    feature = str(data.get("feature") or "").strip() or feature_title(data)
+    objective = str(data.get("objective") or "").strip()
+    sprint = str(data.get("sprint") or "").strip() or "(Optional)"
+    date_val = str(data.get("date") or "").strip() or "(Optional)"
+    prd = str(data.get("prd_reference") or "").strip() or "(Optional)"
+    save = "yes" if data.get("save_to_vault") else "no"
+    host = data.get("host")
+    if not isinstance(host, dict):
+        raise AppError("config JSON has no host")
+    attendees = data.get("attendees") or []
+    if not isinstance(attendees, list):
+        raise AppError("config JSON attendees must be a list")
+    rules = str(data.get("rules") or "")
+    if rules and not rules.endswith("\n"):
+        rules += "\n"
+    parts: list[str] = [
+        new_meeting_frontmatter(
+            feature_slug, meeting_slug, template, created, rooms
+        ),
+        f"# {title}\n",
+        "\n",
+        "## 1. Topic\n",
+        "\n",
+        f"- **Feature:** {feature}\n",
+        "\n",
+        f"- **Objective:** {objective}\n",
+        "\n",
+        f"- **Sprint:** {sprint}\n",
+        "\n",
+        f"- **Date:** {date_val}\n",
+        "\n",
+        f"- **PRD Reference:** {prd}\n",
+        "\n",
+        f"- **Save Minutes to Vault:** {save}\n",
+        "\n",
+        "## 2. Attendance\n",
+        "\n",
+        format_person_section("Host", host),
+    ]
+    for i, att in enumerate(attendees, start=1):
+        if not isinstance(att, dict):
+            raise AppError(f"attendee {i} is not an object")
+        parts.append(format_person_section(f"Attendee {i}", att))
+    parts.extend(
+        [
+            "## 3. Agenda (Optional)\n",
+            "\n",
+            "## 4. Discussion (Optional)\n",
+            "\n",
+            "## 5. Decisions (Optional)\n",
+            "\n",
+            "## 6. Action Items (Optional)\n",
+            "\n",
+            "## 7. Conclusion (Optional)\n",
+            "\n",
+            "## 8. Meeting Rules\n",
+            "\n",
+            rules,
+        ]
+    )
+    text = "".join(parts)
+    if not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def load_config_json(path: str) -> tuple[Path, dict[str, Any]]:
+    file_path = Path(path).expanduser()
+    if not file_path.is_file():
+        raise AppError(f"config JSON not found: {file_path}")
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise AppError(f"invalid config JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise AppError("config JSON must be an object")
+    return file_path, data
+
+
+def _save_config_result(
+    status: str,
+    path: Path,
+    vault: Path,
+    index_needed: bool,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "status": status,
+        "path": vault_relative_path(path, vault),
+        "index_needed": index_needed,
+    }
+    if dry_run:
+        payload["dry_run"] = True
+    return payload
+
+
+def cmd_save_config(
+    vault: Path,
+    config_json: str,
+    room: str,
+    name: str | None,
+    force: bool,
+    dry_run: bool,
+    feature: str | None = None,
+    meeting: str | None = None,
+) -> dict[str, Any]:
+    room_id = (room or "").strip()
+    if not room_id:
+        raise AppError("empty --room")
+    json_path, data = load_config_json(config_json)
+    cfg_root = meeting_config_dir(vault).resolve()
+
+    src = usable_source_path(data.get("source"), vault)
+    if src is not None and not is_template_note(src):
+        if not is_pattern_config(src, vault):
+            return _save_config_result("source", src, vault, False, dry_run)
+        if not dry_run:
+            text = src.read_text(encoding="utf-8")
+            meta, _body = parse_frontmatter(text)
+            rooms = parse_frontmatter_list(meta.get("rooms"))
+            if room_id not in rooms:
+                rooms.append(room_id)
+                text = upsert_frontmatter_rooms(text, rooms)
+                write_text_atomic(src, text)
+            data["source"] = str(src.resolve())
+            write_json_atomic(data, str(json_path))
+        return _save_config_result("reused", src, vault, False, dry_run)
+
+    feature_slug = resolve_feature_slug(data, feature)
+    template = resolve_template_label(data)
+    meeting_slug = resolve_meeting_slug(data, meeting, template_name=template)
+    folder = cfg_root / feature_slug
+    target, action = pick_config_target(folder, meeting_slug, data, force)
+    target = target.resolve()
+    if not is_within(target, cfg_root) or target == cfg_root:
+        raise AppError(
+            f"refusing to write outside MeetingConfiguration: {target}"
+        )
+
+    if action == "reuse":
+        if not dry_run:
+            text = target.read_text(encoding="utf-8")
+            meta, _body = parse_frontmatter(text)
+            rooms = parse_frontmatter_list(meta.get("rooms"))
+            if room_id not in rooms:
+                rooms.append(room_id)
+                text = upsert_frontmatter_rooms(text, rooms)
+                write_text_atomic(target, text)
+            data["source"] = str(target)
+            write_json_atomic(data, str(json_path))
+        return _save_config_result("reused", target, vault, False, dry_run)
+
+    created = today_local()
+    text = render_save_note(
+        data,
+        room_id,
+        name,
+        feature_slug,
+        meeting_slug,
+        template,
+        created,
+        [room_id],
+    )
+    if not dry_run:
+        write_text_atomic(target, text)
+        data["source"] = str(target)
+        write_json_atomic(data, str(json_path))
+    return _save_config_result("wrote", target, vault, True, dry_run)
+
+
+def cmd_configs(vault: Path, feature: str | None) -> dict[str, Any]:
+    root = meeting_config_dir(vault)
+    if not root.is_dir():
+        return {"configs": []}
+    feature_slug = None
+    if feature:
+        feature_slug = slugify(feature)
+        feature_slug, _stripped = without_date_prefix(feature_slug)
+    configs: list[dict[str, Any]] = []
+    feat_dirs = sorted(
+        (p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name
+    )
+    for feat_dir in feat_dirs:
+        if RESERVED_NOTE_RE.match(feat_dir.name):
+            continue
+        if feature_slug and feat_dir.name != feature_slug:
+            continue
+        for md in sorted(feat_dir.glob("*.md"), key=lambda p: p.name):
+            if not md.is_file():
+                continue
+            if RESERVED_NOTE_RE.match(md.name):
+                continue
+            meta, _body = parse_frontmatter(md.read_text(encoding="utf-8"))
+            configs.append(
+                {
+                    "feature": feat_dir.name,
+                    "file": md.name,
+                    "created": meta.get("created"),
+                    "status": meta.get("status"),
+                    "rooms": parse_frontmatter_list(meta.get("rooms")),
+                }
+            )
+    return {"configs": configs}
+
+
 def cmd_record(
     vault: Path,
     config_path: str,
@@ -941,10 +1645,40 @@ def cmd_record(
     new_text = replace_sections_3_to_7(config_text, minutes)
     if transcript:
         new_text = append_transcript_section(new_text, transcript)
-    feature = parsed.get("feature") or ""
-    feature_slug = slugify(feature)
-    date_str = parse_record_date(parsed.get("date") or "")
-    filename = f"{date_str}-{room}.md"
+    meta, body = parse_frontmatter(new_text)
+    feature_raw = (meta.get("feature") or parsed.get("feature") or "").strip()
+    if not feature_raw:
+        feature_raw = feature_title(parsed)
+    if not feature_raw:
+        raise AppError("empty feature on configuration; cannot name MeetingRecord")
+    feature_slug = slugify(feature_raw)
+    feature_slug, _feat_stripped = without_date_prefix(feature_slug)
+    if not feature_slug:
+        raise AppError(f"empty slug from {feature_raw!r}")
+    meeting_raw = (meta.get("meeting") or "").strip()
+    if meeting_raw:
+        meeting_slug = slugify(meeting_raw)
+        meeting_slug, _stripped = without_date_prefix(meeting_slug)
+        if not meeting_slug:
+            raise AppError("empty slug from meeting name")
+    else:
+        tmpl = (meta.get("template") or "").strip() or None
+        meeting_slug = resolve_meeting_slug(
+            parsed, None, template_name=tmpl
+        )
+    created = today_local()
+    if is_within(cfg_file, vault):
+        config_rel = cfg_file.resolve().relative_to(vault.resolve()).as_posix()
+    else:
+        config_rel = str(cfg_file)
+    record_text = new_record_frontmatter(
+        feature_slug, meeting_slug, room, config_rel, created
+    )
+    body = body.lstrip("\n")
+    record_text += "\n" + body if body else "\n"
+    if not record_text.endswith("\n"):
+        record_text += "\n"
+    filename = f"{meeting_slug}-{room}.md"
     dest_dir = meeting_record_dir(vault) / feature_slug
     target = (dest_dir / filename).resolve()
     record_root = meeting_record_dir(vault).resolve()
@@ -952,10 +1686,7 @@ def cmd_record(
         raise AppError(f"refusing to write outside MeetingRecord: {target}")
     if target.exists() and not force:
         raise AppError(f"target exists: {target}. Pass --force to overwrite.")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(new_text, encoding="utf-8")
-    tmp.replace(target)
+    write_text_atomic(target, record_text)
     rel = target.relative_to(vault.resolve()).as_posix()
     sys.stdout.write(rel + "\n")
     return {
@@ -963,6 +1694,54 @@ def cmd_record(
         "vault_relative_path": rel,
         "written": True,
     }
+
+
+def cmd_save_log(
+    vault: Path,
+    config_path: str,
+    room: str,
+    transcript: str,
+    force: bool,
+    dry_run: bool,
+) -> dict[str, Any]:
+    room_id = (room or "").strip()
+    if not room_id or "/" in room_id or "\\" in room_id or room_id in {".", ".."}:
+        raise AppError("invalid --room")
+    cfg_file = Path(config_path).expanduser()
+    if not cfg_file.is_file():
+        raise AppError(f"configuration not found: {cfg_file}")
+    if not is_within(cfg_file, vault):
+        raise AppError(f"configuration is not inside the vault: {cfg_file}")
+    tp = Path(transcript).expanduser()
+    if not tp.is_file():
+        raise AppError(f"transcript not found: {tp}")
+    trans_text = tp.read_text(encoding="utf-8")
+    body = trans_text if trans_text.endswith("\n") or not trans_text else trans_text + "\n"
+    fence = code_fence_for(body)
+    config_rel = vault_relative_path(cfg_file, vault)
+    created = today_local()
+    text = new_log_frontmatter(room_id, config_rel, created)
+    text += f"\n# Transcript — {room_id}\n\n{fence}\n{body}{fence}\n"
+    target = (cfg_file.resolve().parent / "logs" / f"{room_id}.md").resolve()
+    if not is_within(target, vault):
+        raise AppError(f"refusing to write outside the vault: {target}")
+    if target.exists() and not force:
+        raise AppError(f"target exists: {target}. Pass --force to overwrite.")
+    if not dry_run:
+        write_text_atomic(target, text)
+        note_text = cfg_file.read_text(encoding="utf-8")
+        meta, _rest = parse_frontmatter(note_text)
+        if "rooms" in meta:
+            rooms = parse_frontmatter_list(meta.get("rooms"))
+            if room_id not in rooms:
+                rooms.append(room_id)
+                note_text = upsert_frontmatter_rooms(note_text, rooms)
+                write_text_atomic(cfg_file, note_text)
+    rel = vault_relative_path(target, vault)
+    payload: dict[str, Any] = {"status": "wrote", "path": rel}
+    if dry_run:
+        payload["dry_run"] = True
+    return payload
 
 
 class StderrParser(argparse.ArgumentParser):
@@ -983,7 +1762,9 @@ def build_parser() -> StderrParser:
 
     render = sub.add_parser("render", help="render a configuration from a template")
     render.add_argument("--template", required=True)
-    render.add_argument("--name", required=True)
+    render.add_argument("--feature", required=True)
+    render.add_argument("--meeting", default=None)
+    render.add_argument("--name", required=True, help="note title (not the filename)")
     render.add_argument("--values", default=None)
     render.add_argument(
         "--set",
@@ -1020,6 +1801,11 @@ def build_parser() -> StderrParser:
         help="Name=<workspace>[@b1,b2] (repeatable)",
     )
     adhoc.add_argument(
+        "--feature",
+        default=None,
+        help="short feature name stored on the JSON (else the topic)",
+    )
+    adhoc.add_argument(
         "--rules",
         default=None,
         help="meeting rules; default is the Example's six rules",
@@ -1029,6 +1815,31 @@ def build_parser() -> StderrParser:
         default=None,
         help="write JSON to this path (tmp + rename) and print 'wrote <path>'",
     )
+
+    save_parent = argparse.ArgumentParser(add_help=False)
+    save_parent.add_argument("--config-json", required=True)
+    save_parent.add_argument("--room", required=True)
+    save_parent.add_argument("--feature", default=None)
+    save_parent.add_argument("--meeting", default=None)
+    save_parent.add_argument("--name", default=None)
+    save_parent.add_argument("--force", action="store_true")
+    save_parent.add_argument("--dry-run", action="store_true")
+    sub.add_parser(
+        "save-config",
+        parents=[save_parent],
+        help="write JSON as SharedPlan/MeetingConfiguration/<feature>/<meeting>.md",
+    )
+    sub.add_parser(
+        "save-note",
+        parents=[save_parent],
+        help="alias of save-config",
+    )
+
+    configs_p = sub.add_parser(
+        "configs",
+        help="list saved MeetingConfiguration notes",
+    )
+    configs_p.add_argument("--feature", default=None)
 
     record = sub.add_parser("record", help="write minutes into MeetingRecord")
     record.add_argument("--config", required=True)
@@ -1046,6 +1857,16 @@ def build_parser() -> StderrParser:
         metavar="PATH",
         help="extract last SUMMARY from this transcript (also sets the Transcript link)",
     )
+
+    save_log = sub.add_parser(
+        "save-log",
+        help="write the transcript next to a configuration note (logs/<room>.md)",
+    )
+    save_log.add_argument("--config", required=True, help="configuration note path")
+    save_log.add_argument("--room", required=True)
+    save_log.add_argument("--transcript", required=True)
+    save_log.add_argument("--force", action="store_true")
+    save_log.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -1062,6 +1883,8 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any] | None:
             args.force,
             args.dry_run,
             args.set,
+            args.feature,
+            args.meeting,
         )
     if args.command == "parse":
         data = cmd_parse(args.path)
@@ -1071,12 +1894,27 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any] | None:
             return None
         return data
     if args.command == "adhoc":
-        data = cmd_adhoc(args.topic, args.host, args.attendee, args.rules)
+        data = cmd_adhoc(
+            args.topic, args.host, args.attendee, args.rules, args.feature
+        )
         if args.out:
             target = write_json_atomic(data, args.out)
             sys.stdout.write(f"wrote {target}\n")
             return None
         return data
+    if args.command in {"save-config", "save-note"}:
+        return cmd_save_config(
+            vault,
+            args.config_json,
+            args.room,
+            args.name,
+            args.force,
+            args.dry_run,
+            args.feature,
+            args.meeting,
+        )
+    if args.command == "configs":
+        return cmd_configs(vault, args.feature)
     if args.command == "record":
         return cmd_record(
             vault,
@@ -1087,6 +1925,15 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any] | None:
             args.transcript,
             args.from_transcript,
         )
+    if args.command == "save-log":
+        return cmd_save_log(
+            vault,
+            args.config,
+            args.room,
+            args.transcript,
+            args.force,
+            args.dry_run,
+        )
     raise AppError(f"unknown command: {args.command}")
 
 
@@ -1095,9 +1942,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         payload = dispatch(args)
-        # record already printed the vault-relative path; still emit JSON after it
-        # so callers can parse either line. For record, print JSON on stderr? Spec
-        # says print the vault-relative path. Keep stdout as that path only.
+        # record already printed the vault-relative path.
         if args.command == "record":
             return 0
         if payload is not None:

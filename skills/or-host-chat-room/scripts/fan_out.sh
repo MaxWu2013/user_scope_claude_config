@@ -45,6 +45,13 @@ fi
 
 META_FILE="$STATE/config-meta.json"
 printf '%s\n' "$JSON_TEXT" > "$META_FILE"
+if [ "$JSON" = "-" ]; then
+  printf '%s\n' "$META_FILE" > "$STATE/config-json-path"
+elif [ -f "$JSON" ]; then
+  printf '%s\n' "$(cd "$(dirname "$JSON")" && pwd)/$(basename "$JSON")" > "$STATE/config-json-path"
+else
+  printf '%s\n' "$JSON" > "$STATE/config-json-path"
+fi
 
 PEOPLE_FILE="$STATE/.fan-out-people.jsonl"
 python3 -I -c '

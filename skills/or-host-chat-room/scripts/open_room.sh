@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Open a real-a2a P2P meeting room in tmux session cr-<room>.
-# Usage: open_room.sh --room ROOM --topic TEXT
+# Usage: open_room.sh --room ROOM --topic TEXT [--config-json PATH]
 set -euo pipefail
 
 SKILL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=/dev/null
 . "$SKILL_DIR/scripts/_lib.sh"
 
-TOPIC=""; ROOM=""
+TOPIC=""; ROOM=""; CONFIG_JSON=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --topic) TOPIC="${2:-}"; shift 2;;
     --room)  ROOM="${2:-}";  shift 2;;
+    --config-json) CONFIG_JSON="${2:-}"; shift 2;;
     -h|--help) sed -n '2,3p' "$0"; exit 0;;
     *) echo "unknown arg: $1" >&2; exit 2;;
   esac
@@ -40,6 +41,16 @@ if tmux has-session -t "$SESSION" 2>/dev/null; then
 fi
 
 mkdir -p "$STATE"
+if [ -z "$CONFIG_JSON" ] && [ -f "$(chat_room_home)/${ROOM}.config.json" ]; then
+  CONFIG_JSON="$(chat_room_home)/${ROOM}.config.json"
+fi
+if [ -n "$CONFIG_JSON" ]; then
+  if [ -f "$CONFIG_JSON" ]; then
+    printf '%s\n' "$(cd "$(dirname "$CONFIG_JSON")" && pwd)/$(basename "$CONFIG_JSON")" > "$STATE/config-json-path"
+  else
+    printf '%s\n' "$CONFIG_JSON" > "$STATE/config-json-path"
+  fi
+fi
 printf '%s\n' "$TOPIC"   > "$STATE/topic.txt"
 printf '%s\n' "$HOST"    > "$STATE/host-identity"
 printf '%s\n' "$SESSION" > "$STATE/host-session"

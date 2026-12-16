@@ -1,0 +1,42 @@
+{
+  "feature": "Review pazzy-app PR #1176: dev-only client CONNECT proxy pinning pts.partying.dev to Cloudflare anycast IPs 162.159.135.1/.2 and 162.159.140.1/.2 so China testers reach the dev API faster. Review-only, no code changes.",
+  "objective": "Review pazzy-app PR #1176: dev-only client CONNECT proxy pinning pts.partying.dev to Cloudflare anycast IPs 162.159.135.1/.2 and 162.159.140.1/.2 so China testers reach the dev API faster. Review-only, no code changes.",
+  "sprint": "",
+  "date": "",
+  "prd_reference": "",
+  "save_to_vault": false,
+  "host": {
+    "name": "APP",
+    "role": "app",
+    "workspace": "~/workplace/OlaChat/pazzy-app",
+    "branches": [
+      "jiajun/feature/dev-cn-cf-route"
+    ],
+    "responsibility": "",
+    "kind": "single"
+  },
+  "attendees": [
+    {
+      "name": "PM",
+      "role": "pm",
+      "workspace": "~/workplace/OlaChat/PRD/pt-prd",
+      "branches": [
+        "main"
+      ],
+      "responsibility": "",
+      "kind": "single"
+    },
+    {
+      "name": "Server",
+      "role": "server",
+      "workspace": "~/workplace/OlaChat/Partying_server_repos",
+      "branches": [
+        "main"
+      ],
+      "responsibility": "",
+      "kind": "group"
+    }
+  ],
+  "rules": "- Each peer must analyse its assigned workspace and branch.\n- Each peer must verify its actual Git branch before analysis.\n- Discussions must be based on verified facts rather than assumptions.\n- All peers can raise questions, challenge proposals and suggest solutions.\n- No source code modification during the meeting.\n- The host is responsible for coordinating the meeting and summarising the outcomes.\n",
+  "source": null
+}

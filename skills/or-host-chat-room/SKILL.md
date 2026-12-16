@@ -13,7 +13,9 @@ auto-approve permission prompts, and (only when asked) write minutes back to the
 vault.
 
 State lives under `/tmp/chat-room/<room>/` (override with `CHAT_ROOM_HOME`; literal
-`/tmp`, not `$TMPDIR`). The log stays there after close.
+`/tmp`, not `$TMPDIR`) while the meeting runs. At close, a room started from a
+configuration note also writes the transcript next to that note (`VAULT_LOG=`).
+An ad-hoc room leaves the transcript in `/tmp/chat-room/` only.
 Scripts: `~/.claude/skills/or-host-chat-room/scripts/`.
 
 ## Naming
@@ -32,6 +34,58 @@ Scripts: `~/.claude/skills/or-host-chat-room/scripts/`.
 | Claude session label | `<role>@<room>` (`claude --name`) | `server@grooming-12141530` |
 
 Identities stay short because the daemon socket path has a 104-byte AF_UNIX limit.
+
+## Saving configurations
+
+A room started from a configuration note keeps that note (`source`). `save-config`
+appends the room to `rooms:` when the note is under
+`SharedPlan/MeetingConfiguration/<feature-slug>/<meeting-slug>.md`.
+
+An ad-hoc room does **not** auto-save a configuration note. `save-config` is
+optional: run it only when the user explicitly asks to save the ad-hoc setup as
+a reusable note. Then it writes under
+`SharedPlan/MeetingConfiguration/<feature-slug>/<meeting-slug>.md`.
+
+- `feature-slug` — slug of explicit `--feature` if given; otherwise the first
+  clause of the JSON `feature`, else of `objective` (stop at `:`, `(`, `,`, `.`
+  or ` — `, then ≤60 characters at a word boundary).
+- `meeting-slug` — slug of `--meeting` if given, else the template kind
+  (`sprint-grooming` for `Template --- Sprint Grooming Meeting.md`). Ad-hoc
+  rooms use `pr-review` if the objective mentions a PR / pull request review,
+  `prd-review` for a PRD review, otherwise `discussion`. A leading
+  `YYYY-MM-DD-` is stripped; names never start with a date.
+
+Template and Example files at the top of MeetingConfiguration/ stay put.
+
+Frontmatter:
+
+```
+---
+type: meeting-configuration
+feature: <feature-slug>
+meeting: <meeting-slug>
+template: "Template --- Sprint Grooming Meeting.md"   # or "adhoc"
+status: active
+created: <YYYY-MM-DD>
+rooms: [<room>, ...]
+tags: [meeting-configuration, <meeting-slug>]
+---
+```
+
+Reuse: if that path already exists and the participants (name, workspace,
+branches, kind) and rules match, append the room to `rooms:` (`reused`). A
+different config writes `<meeting-slug>-2.md` (then `-3`, …). `--force`
+overwrites the base file. A run that started from a note already has its
+note; if that note is outside the pattern, it is left in place (`source`).
+A source path is used only when it is an existing file in the current vault;
+otherwise save-config writes a new note as usual. A Template is never left in
+place as `source`.
+
+At close, a note-started room always writes the transcript next to the
+configuration note (`<dir of note>/logs/<room>.md`, `VAULT_LOG=`). That write
+does not depend on the Save Minutes to Vault toggle, and the log is not added
+to INDEX.md. An ad-hoc room keeps the transcript in `/tmp/chat-room/` only.
+Minutes (`record`) are a separate vault write; see Save Minutes to Vault.
 
 ## Worktree rules
 
@@ -59,9 +113,13 @@ Log every approval to `supervise.log`. There is no denylist.
 ## Save Minutes to Vault
 
 Section 1 bullet `Save Minutes to Vault`: `yes` / `true` / `on` → `save_to_vault=true`.
-Missing or anything else → false. Ad-hoc mode is always false. The `/tmp` transcript
-is always kept. When true at the end of the meeting, also record minutes in the vault
-and index them (step 7). When false, skip the vault and report the `/tmp` transcript.
+Missing or anything else → false. Ad-hoc mode is always false. An ad-hoc room saved as a
+note still has `Save Minutes to Vault: no`; minutes are only written when a run starts
+from a note that says yes. The toggle does **not** control the transcript log next to
+the configuration note — close always writes that for a note-started room. The `/tmp`
+transcript is always kept. When true at the end of the meeting, also record minutes
+in the vault and index them (step 7). When false, skip `record` / INDEX.md; still
+report `TRANSCRIPT=` and (for a note-started room) `VAULT_LOG=`.
 
 ## Procedure
 
@@ -77,29 +135,32 @@ name first, the same way as step 2 (`ROOM=<slug>-$(date +%m%d%H%M)`), then:
 ```bash
 python3 -I ~/.claude/skills/or-host-chat-room/scripts/meeting_config.py adhoc \
   --topic '<text>' \
+  [--feature '<feature>'] \
   --host 'Name=<workspace>[@b1,b2]' \
   [--attendee 'Name=<workspace>[@b1,b2]']... \
   [--rules '<text>'] \
   --out "/tmp/chat-room/<room>.config.json"
 ```
 
+Pass a short `--feature` (prefer an existing `SharedPlan/DevelopmentPlan/<feature>`
+folder name when the room is about that feature).
+
 `adhoc` writes the same JSON schema as `parse`, with `save_to_vault=false` and
 `source=null`. Default rules are the Example's six. Branches default to `[main]`
-for git workspaces and `[]` for docs. Continue at step 2 with that JSON.
+for git workspaces and `[]` for docs.
 
-Offer "save this as a meeting configuration note?" only as an option. If they want
-one:
+Continue at step 2 with that JSON. Do **not** run `save-config` for an ad-hoc
+room unless the user explicitly asks to save the setup as a reusable note.
+
+`render` is for drafting a brand-new note from the template, not the ad-hoc save path:
 
 ```bash
 python3 -I ~/.claude/skills/or-host-chat-room/scripts/meeting_config.py templates
 python3 -I ~/.claude/skills/or-host-chat-room/scripts/meeting_config.py render \
-  --template 'Sprint Grooming Meeting' --name '<Name>' \
+  --template 'Sprint Grooming Meeting' --feature '<feature>' \
+  [--meeting '<meeting>'] --name '<Title>' \
   --set key=value [--set key=value]... [--force] [--dry-run]
 ```
-
-Ask once for missing values, then index the new note with
-`python3 -I ~/.claude/skills/tl-resolve-obsidian-doc/scripts/obsidian_vault.py plan-add`
-and the `file-writer` agent for `INDEX.md`.
 
 ### 2. Plan
 
@@ -116,6 +177,36 @@ If step 1 already wrote JSON via `adhoc --out`, skip `parse`. Otherwise:
 python3 -I ~/.claude/skills/or-host-chat-room/scripts/meeting_config.py parse '<config-path>' \
   --out "/tmp/chat-room/<room>.config.json"
 ```
+
+After `parse` (a room started from a note) and the room name is chosen, run
+`save-config` so the note's `rooms:` list includes this room (interactive and
+unattended alike).
+
+After `adhoc --out`, skip `save-config` unless the user explicitly asks to save
+the ad-hoc setup as a reusable note.
+
+```bash
+python3 -I ~/.claude/skills/or-host-chat-room/scripts/meeting_config.py save-config \
+  --config-json "/tmp/chat-room/<room>.config.json" \
+  --room '<room>' \
+  [--feature '<feature>'] [--meeting '<meeting>']
+```
+
+It prints one JSON object:
+`{"status": "wrote|reused|source", "path": "<vault-relative>", "index_needed": true|false}`
+plus `"dry_run": true` when `--dry-run`. `index_needed` is true only for `wrote`
+(including a dry run that would write).
+
+If `index_needed`:
+
+```bash
+python3 -I ~/.claude/skills/tl-resolve-obsidian-doc/scripts/obsidian_vault.py plan-add \
+  '<path>' --title '<feature> — <meeting>' --description '<objective, one line>'
+```
+
+Then give the `file-writer` agent the exact edits it returns. The INDEX.md
+section is `### MeetingConfiguration/<feature-slug>` under `## SharedPlan`, in
+the same style as `### DevelopmentPlan/<feature>`.
 
 Show a table: role, workspace, branches → worktree paths, identity, save-to-vault.
 Confirm once. `--out` writes the JSON (the rest of the scripts take `--config-json`).
@@ -234,7 +325,7 @@ Close:
 
 ```bash
 bash ~/.claude/skills/or-host-chat-room/scripts/close_room.sh --room '<room>' \
-  [--close-windows] [--keep-worktrees]
+  [--close-windows] [--keep-worktrees] [--no-vault-log]
 ```
 
 Close writes `closed`, sends SIGINT to daemons we started, removes clean
@@ -242,6 +333,13 @@ worktrees (`git worktree remove`; dirty ones are kept and reported), and
 `git worktree prune` on each source repo. `--keep-worktrees` skips removal.
 The state dir stays (transcript, `supervise.log`, `roster.tsv`, peer logs).
 It prints `TRANSCRIPT=<path>` at the end.
+
+For a note-started room it also writes the transcript next to the configuration
+note (`<dir of note>/logs/<room>.md`) and prints `VAULT_LOG=<vault-relative>`.
+That log is not added to INDEX.md. For an ad-hoc room it prints
+`VAULT_LOG=none (ad-hoc room; transcript stays in /tmp)`. `--no-vault-log`
+skips the vault log write. A save-log failure prints a warning and does not
+stop the close.
 
 If `save_to_vault` is yes (never for ad-hoc) and a SUMMARY was found:
 
@@ -253,15 +351,19 @@ python3 -I ~/.claude/skills/tl-resolve-obsidian-doc/scripts/obsidian_vault.py pl
 ```
 
 Then the `file-writer` agent updates `INDEX.md` from that plan.
-`record` writes `SharedPlan/MeetingRecord/<feature-slug>/<YYYY-MM-DD>-<room>.md`
+`record` writes
+`SharedPlan/MeetingRecord/<feature-slug>/<meeting-slug>-<room>.md`
+with frontmatter `type: meeting-record`, `feature`, `meeting`, `room`,
+`config: "<vault-relative config path>"`, `created`,
+`tags: [meeting-record, <meeting-slug>]`
 (the configuration with sections 3–7 replaced, plus a `## Transcript` section
 linking the `/tmp` log). It refuses overwrite without `--force` and prints the
 vault-relative path. `--from-transcript` extracts the last `SUMMARY` (multi-line
 or `|`-separated) and sets the Transcript link. `--minutes -` remains for
 compatibility; do not use it from this skill (stdin is blocked).
 
-If `save_to_vault` is no, the run was ad-hoc, or there was no summary: skip the
-vault and report the `/tmp` transcript path (`TRANSCRIPT=`).
+If `save_to_vault` is no, the run was ad-hoc, or there was no summary: skip
+`record` and INDEX.md. Still report `TRANSCRIPT=` (and `VAULT_LOG=` from close).
 
 **Close on every exit path.** An open room leaves daemon sockets that make the
 ralph2ralph Stop hook refuse to stop any session on the machine.

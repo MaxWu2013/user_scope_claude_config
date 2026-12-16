@@ -30,6 +30,8 @@ pass=$((pass + 1))
 BIN="$tmp/bin"
 mkdir -p "$BIN"
 export PATH="$BIN:$PATH"
+REAL_PYTHON="$(command -v python3)"
+[ -n "$REAL_PYTHON" ] || { echo "FATAL: python3 not on PATH" >&2; exit 1; }
 
 cat > "$BIN/tmux" <<'EOF'
 #!/usr/bin/env bash
@@ -102,7 +104,139 @@ if ! grep -F -q "TRANSCRIPT=" "$tmp/out"; then ok=1; why="${why:+$why; }no TRANS
 if [ -n "$trans" ] && ! grep -F -q "TRANSCRIPT=$trans" "$tmp/out"; then
   ok=1; why="${why:+$why; }TRANSCRIPT path mismatch"
 fi
+if ! grep -F -q "VAULT_LOG=none (ad-hoc room; transcript stays in /tmp)" "$tmp/out"; then
+  ok=1; why="${why:+$why; }no VAULT_LOG=none for ad-hoc"
+fi
 finish "close_room.sh keeps state dir and transcript" "$ok" "$why"
+
+setup_room() {
+  local room="$1" state="$CHAT_ROOM_HOME/$1"
+  mkdir -p "$state"
+  printf '%s\n' "${room}-mod" > "$state/host-identity"
+  printf '%s\n' "own" > "$state/room-mode"
+  printf '%s\n' "cr-$room" > "$state/host-session"
+  printf '%s\n' "chat line" > "$state/host.log"
+  printf '%s\n' "approved" > "$state/supervise.log"
+  : > "$state/roster.tsv"
+}
+
+write_note_config() {
+  local room="$1" note="$2"
+  local cfg="$CHAT_ROOM_HOME/${room}.config.json"
+  local state="$CHAT_ROOM_HOME/$room"
+  "$REAL_PYTHON" -I -c 'import json,sys; json.dump({"source": sys.argv[1]}, open(sys.argv[2],"w"))' "$note" "$cfg"
+  printf '%s\n' "$cfg" > "$state/config-json-path"
+}
+
+echo "===== note-started room writes VAULT_LOG ====="
+ROOM_NOTE="note-12010001"
+setup_room "$ROOM_NOTE"
+VAULT="$tmp/vault"
+NOTE_DIR="$VAULT/SharedPlan/MeetingConfiguration/feat"
+mkdir -p "$NOTE_DIR"
+NOTE="$NOTE_DIR/sprint-grooming.md"
+cat > "$NOTE" <<'EOF'
+---
+type: meeting-configuration
+rooms: [other]
+---
+# Config
+EOF
+write_note_config "$ROOM_NOTE" "$NOTE"
+export OBSIDIAN_VAULT="$VAULT"
+last_rc=0
+bash "$CLOSE" --room "$ROOM_NOTE" --keep-worktrees >"$tmp/out-note" 2>"$tmp/err-note" || last_rc=$?
+echo "--- exit $last_rc ---"
+echo "--- stdout ---"
+cat "$tmp/out-note"
+echo "--- stderr ---"
+cat "$tmp/err-note"
+echo
+ok=0
+why=""
+WANT_REL="SharedPlan/MeetingConfiguration/feat/logs/${ROOM_NOTE}.md"
+if [ "$last_rc" -ne 0 ]; then ok=1; why="exit $last_rc"; fi
+if ! grep -F -q "VAULT_LOG=$WANT_REL" "$tmp/out-note"; then
+  ok=1; why="${why:+$why; }missing VAULT_LOG=$WANT_REL"
+fi
+if [ ! -f "$VAULT/$WANT_REL" ]; then
+  ok=1; why="${why:+$why; }log file not written"
+fi
+if [ -f "$VAULT/$WANT_REL" ] && ! grep -F -q "type: meeting-log" "$VAULT/$WANT_REL"; then
+  ok=1; why="${why:+$why; }log missing meeting-log frontmatter"
+fi
+finish "note-started room produces VAULT_LOG=<path>" "$ok" "$why"
+
+echo "===== save-log failure does not stop close ====="
+ROOM_FAIL="fail-12010002"
+setup_room "$ROOM_FAIL"
+NOTE_FAIL="$NOTE_DIR/fail-meeting.md"
+cat > "$NOTE_FAIL" <<'EOF'
+---
+type: meeting-configuration
+rooms: []
+---
+# Fail
+EOF
+write_note_config "$ROOM_FAIL" "$NOTE_FAIL"
+FAILBIN="$tmp/failbin"
+mkdir -p "$FAILBIN"
+cat > "$FAILBIN/python3" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "save-log" ]; then
+    echo "simulated save-log failure" >&2
+    exit 4
+  fi
+done
+exec "$REAL_PYTHON" "\$@"
+EOF
+chmod +x "$FAILBIN/python3"
+last_rc=0
+PATH="$FAILBIN:$PATH" bash "$CLOSE" --room "$ROOM_FAIL" --keep-worktrees >"$tmp/out-fail" 2>"$tmp/err-fail" || last_rc=$?
+echo "--- exit $last_rc ---"
+echo "--- stdout ---"
+cat "$tmp/out-fail"
+echo "--- stderr ---"
+cat "$tmp/err-fail"
+echo
+ok=0
+why=""
+if [ "$last_rc" -ne 0 ]; then ok=1; why="exit $last_rc"; fi
+if [ ! -f "$CHAT_ROOM_HOME/$ROOM_FAIL/closed" ]; then
+  ok=1; why="${why:+$why; }no closed file"
+fi
+if ! grep -F -q "WARN: save-log failed (exit 4)" "$tmp/out-fail"; then
+  ok=1; why="${why:+$why; }missing WARN with exit code"
+fi
+if ! grep -F -q "TRANSCRIPT=" "$tmp/out-fail"; then
+  ok=1; why="${why:+$why; }no TRANSCRIPT="
+fi
+finish "save-log failure does not stop the close" "$ok" "$why"
+
+echo "===== --no-vault-log skips save-log ====="
+ROOM_SKIP="skip-12010003"
+setup_room "$ROOM_SKIP"
+write_note_config "$ROOM_SKIP" "$NOTE"
+last_rc=0
+bash "$CLOSE" --room "$ROOM_SKIP" --keep-worktrees --no-vault-log >"$tmp/out-skip" 2>"$tmp/err-skip" || last_rc=$?
+echo "--- exit $last_rc ---"
+echo "--- stdout ---"
+cat "$tmp/out-skip"
+echo "--- stderr ---"
+cat "$tmp/err-skip"
+echo
+ok=0
+why=""
+SKIP_LOG="$VAULT/SharedPlan/MeetingConfiguration/feat/logs/${ROOM_SKIP}.md"
+if [ "$last_rc" -ne 0 ]; then ok=1; why="exit $last_rc"; fi
+if [ -f "$SKIP_LOG" ]; then
+  ok=1; why="${why:+$why; }log was written despite --no-vault-log"
+fi
+if ! grep -F -q "VAULT_LOG=skipped (--no-vault-log)" "$tmp/out-skip"; then
+  ok=1; why="${why:+$why; }missing VAULT_LOG=skipped"
+fi
+finish "--no-vault-log skips vault log" "$ok" "$why"
 
 echo "-----"
 echo "$pass passed, $fail failed"

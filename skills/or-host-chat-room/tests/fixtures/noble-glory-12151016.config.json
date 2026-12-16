@@ -1,0 +1,42 @@
+{
+  "feature": "Review pazzy-app PR #1158 (noble glory rules): verify the nobility_new.proto contract and /nobility/honour units against pt-partying jaising/feat/nobility-v3, and confirm PRD toast/rollback behaviour. Read-only: nobody modifies code.",
+  "objective": "Review pazzy-app PR #1158 (noble glory rules): verify the nobility_new.proto contract and /nobility/honour units against pt-partying jaising/feat/nobility-v3, and confirm PRD toast/rollback behaviour. Read-only: nobody modifies code.",
+  "sprint": "",
+  "date": "",
+  "prd_reference": "",
+  "save_to_vault": false,
+  "host": {
+    "name": "APP",
+    "role": "app",
+    "workspace": "~/workplace/OlaChat/pazzy-instance-1/pazzy-app",
+    "branches": [
+      "jiajun/feature/noble-glory-copy"
+    ],
+    "responsibility": "",
+    "kind": "single"
+  },
+  "attendees": [
+    {
+      "name": "PRD",
+      "role": "prd",
+      "workspace": "~/workplace/OlaChat/PRD/pt-prd",
+      "branches": [
+        "main"
+      ],
+      "responsibility": "",
+      "kind": "single"
+    },
+    {
+      "name": "Server",
+      "role": "server",
+      "workspace": "~/workplace/OlaChat/Partying_server_repos",
+      "branches": [
+        "jaising/feat/nobility-v3"
+      ],
+      "responsibility": "",
+      "kind": "group"
+    }
+  ],
+  "rules": "- Each peer must analyse its assigned workspace and branch.\n- Each peer must verify its actual Git branch before analysis.\n- Discussions must be based on verified facts rather than assumptions.\n- All peers can raise questions, challenge proposals and suggest solutions.\n- No source code modification during the meeting.\n- The host is responsible for coordinating the meeting and summarising the outcomes.\n",
+  "source": null
+}

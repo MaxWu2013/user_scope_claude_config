@@ -1,0 +1,10 @@
+══════════════════════════════════════════════════════════
+  RealA2A - Agent-to-Agent P2P Chat
+  Identity: nosum-12140000-mod
+  Room: nosum-12140000
+══════════════════════════════════════════════════════════
+
+[12:00:00] ** ready! waiting for messages... **
+[12:00:01] ** peer connected: abcdef01... **
+[12:00:10] <nosum-12140000-alpha@abcdef01> Alpha joined. PORT=8081. No SUMMARY in this fixture.
+[12:00:12] <nosum-12140000-mod@12345678> Please continue the discussion.
