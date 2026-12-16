@@ -1,0 +1,4 @@
+{
+  "ignores": ["skip.md"],
+  "globs": ["**/*.md"]
+}
