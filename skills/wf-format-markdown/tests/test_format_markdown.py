@@ -70,6 +70,7 @@ def make_repo(tmp: Path) -> None:
     shutil.copy(FIXTURES / "good.md", tmp / "good.md")
     shutil.copy(FIXTURES / "overlap.md", tmp / "overlap.md")
     shutil.copy(FIXTURES / "with space.md", tmp / "with space.md")
+    shutil.copy(FIXTURES / "longline.md", tmp / "longline.md")
     shutil.copytree(FIXTURES / "projcfg", tmp / "projcfg")
     for name in ("ignores", "quiet", "fixcfg"):
         shutil.copytree(FIXTURES / name, tmp / name)
@@ -117,13 +118,13 @@ class TestConfigDetection(unittest.TestCase):
             target.write_text("x\n", encoding="utf-8")
             self.assertEqual(fm.find_config_kind(target, root), "project")
 
-    def test_skill_default_when_none(self) -> None:
+    def test_markdownlint_default_when_none(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             (root / ".git").mkdir()
             target = root / "x.md"
             target.write_text("x\n", encoding="utf-8")
-            self.assertEqual(fm.find_config_kind(target, root), "skill-default")
+            self.assertEqual(fm.find_config_kind(target, root), "markdownlint-default")
 
     def test_config_above_root_ignored(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -134,7 +135,7 @@ class TestConfigDetection(unittest.TestCase):
             (root / ".git").mkdir()
             target = root / "x.md"
             target.write_text("x\n", encoding="utf-8")
-            self.assertEqual(fm.find_config_kind(target, root), "skill-default")
+            self.assertEqual(fm.find_config_kind(target, root), "markdownlint-default")
 
 
 class TestCommandBuilding(unittest.TestCase):
@@ -142,15 +143,13 @@ class TestCommandBuilding(unittest.TestCase):
         cmd = fm.build_lint_command(
             ["markdownlint-cli2"],
             ["doc.md", "with space.md"],
-            "skill-default",
+            "markdownlint-default",
         )
         self.assertEqual(cmd[0], "markdownlint-cli2")
         self.assertIn("--no-globs", cmd)
         self.assertIn(":doc.md", cmd)
         self.assertIn(":with space.md", cmd)
-        self.assertIn("--config", cmd)
-        cfg = cmd[cmd.index("--config") + 1]
-        self.assertTrue(cfg.endswith("default.markdownlint-cli2.jsonc"))
+        self.assertNotIn("--config", cmd)
 
     def test_project_omits_config(self) -> None:
         cmd = fm.build_lint_command(["markdownlint-cli2"], ["a.md"], "project")
@@ -432,7 +431,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("MD022", rules)
         self.assertIn("MD032", rules)
         self.assertIn("MD040", rules)
-        self.assertEqual(payload["runs"][0]["config"], "skill-default")
+        self.assertEqual(payload["runs"][0]["config"], "markdownlint-default")
 
     def test_fix_bad_leaves_md040(self) -> None:
         proc = run_script([*self.flags, "fix", "bad.md"], cwd=self.root)
@@ -443,6 +442,17 @@ class TestEndToEnd(unittest.TestCase):
         self.assertNotIn("MD022", rules)
         text = (self.root / "bad.md").read_text(encoding="utf-8")
         self.assertIn("\n\n", text)
+
+    def test_check_long_line_md013(self) -> None:
+        proc = self._check("longline.md")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        rules = {
+            str(item["rule"]).split("/", 1)[0]
+            for item in payload["runs"][0]["issues"]
+        }
+        self.assertEqual(rules, {"MD013"})
+        self.assertEqual(payload["runs"][0]["config"], "markdownlint-default")
 
     def test_check_good_and_space_name(self) -> None:
         proc = self._check("good.md", "with space.md")
@@ -478,7 +488,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(rules, {"MD040"})
         self.assertGreaterEqual(payload["runs"][0]["fix_passes"], 2)
         text = (self.root / "overlap.md").read_text(encoding="utf-8")
-        self.assertIn("## Steps\n\n- one", text)
+        self.assertIn("## Steps\n\n* one", text)
 
     def test_stdin_overlap_inserts_blank_line(self) -> None:
         proc = run_script(
@@ -486,7 +496,7 @@ class TestEndToEnd(unittest.TestCase):
             cwd=self.root,
             stdin="# Demo\nSome text.\n## Steps\n* one\n* two\n",
         )
-        self.assertIn("## Steps\n\n- one", proc.stdout)
+        self.assertIn("## Steps\n\n* one", proc.stdout)
 
     def test_check_ignored_file_exit_4(self) -> None:
         proc = self._check("ignores/skip.md")

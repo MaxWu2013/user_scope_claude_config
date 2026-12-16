@@ -1,6 +1,6 @@
 ---
 name: wf-format-markdown
-description: "Write, create, edit, format and lint Markdown files with markdownlint-cli2 through the bundled format_markdown.py (fix in place, check, or stdin→stdout formatting of a new draft), respecting project markdownlint config and falling back to a bundled default. Use when asked to write/create/format/lint/clean up a .md file, fix markdownlint warnings like MD022/MD032/MD040, \"format this markdown\", or invoked as /wf-format-markdown [files...] [--check]."
+description: "Write, create, edit, format and lint Markdown files with markdownlint-cli2 through the bundled format_markdown.py (fix in place, check, or stdin→stdout formatting of a new draft), respecting project markdownlint config and falling back to markdownlint's built-in defaults. Use when asked to write/create/format/lint/clean up a .md file, fix markdownlint warnings like MD022/MD032/MD040, \"format this markdown\", or invoked as /wf-format-markdown [files...] [--check]."
 argument-hint: "[files...] [--check to only report]"
 ---
 
@@ -49,9 +49,29 @@ Ask once (AskUserQuestion) whether to use `npx --yes markdownlint-cli2@0.24.2` (
 
 and report that lint was not run. Do not install anything globally yourself.
 
-## Default rules
+## Writing for the default rules
 
-`assets/default.markdownlint-cli2.jsonc` is used only when no project config is found walking from the file up to the project root (`.git` or `package.json`). It enables `default`, ATX headings, dash lists, 2-space list indent, `MD013` off, `MD024` siblings only, ordered-list style `one_or_ordered`, inline HTML (`MD033`) and first-line H1 (`MD041`) off, fenced/backtick/underscore/asterisk styles.
+When no project config is found walking from the file up to the project
+root (`.git` or `package.json`), the skill uses markdownlint's built-in
+defaults — the same rules an editor such as LazyVim applies when the
+project has no config.
+
+- **MD013**: keep lines at most 80 characters, including list items and
+  front matter values; wrap prose by hand (`--fix` cannot). A line may
+  exceed 80 only when the part past column 80 has no spaces (e.g. a long
+  URL). Applies to code blocks and tables too unless the project
+  configures otherwise; keep table rows short or move long values out of
+  the table.
+- **MD025**: one top-level heading. A front-matter `title:` counts as one,
+  so do not use both `title:` and a `#` H1.
+- **MD060**: consistent table pipe spacing, e.g. `| a | b |` and
+  `| --- | --- |`.
+- **MD031** / **MD040**: blank lines around fenced code; give every fence
+  a language (`text` for logs and command output).
+- **MD022** / **MD032**: blank lines around headings and lists.
+
+Some editors also run a formatter (e.g. LazyVim runs prettier before
+markdownlint-cli2 on save), which may reformat tables.
 
 ## Common issues
 
@@ -59,7 +79,7 @@ and report that lint was not run. Do not install anything globally yourself.
 - **MD021** — spaces inside closed ATX headings (`## Title ##`); check project settings.
 - **MD031 / MD032** — blank lines around fences and lists (`--fix` can repair).
 - **MD040** — fence language; **not** auto-fixable, set it by hand.
-- **MD013** — line length; **not** auto-fixable; do not break URLs, tables or code. Off in the skill default.
+- **MD013** — line length; **not** auto-fixable; do not break URLs, tables or code.
 - **MD024 / MD036 / MD041** — **not** auto-fixable.
 
 The project may customize or disable any of these. markdownlint is a linter with fixes for some violations, not a full formatter. Reference: https://github.com/DavidAnson/markdownlint-cli2

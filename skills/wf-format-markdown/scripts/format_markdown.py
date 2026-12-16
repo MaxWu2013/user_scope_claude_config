@@ -41,10 +41,6 @@ MAX_FIX_PASSES = 3
 CHECK_MODIFIED_MESSAGE = "project config enables fix; check results are unreliable"
 
 
-def default_config_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "assets" / "default.markdownlint-cli2.jsonc"
-
-
 def find_project_root(path: Path) -> Path:
     start = (path if path.is_dir() else path.parent).resolve()
     for candidate in [start, *start.parents]:
@@ -70,7 +66,7 @@ def find_config_kind(path: Path, root: Path) -> str:
     for directory in _walk_up(folder, root):
         if any((directory / name).is_file() for name in CONFIG_NAMES):
             return "project"
-    return "skill-default"
+    return "markdownlint-default"
 
 
 def resolve_tool(files: list[Path], root: Path, allow_npx: bool) -> list[str] | None:
@@ -103,8 +99,9 @@ def build_lint_command(
     tool: list[str], rel_files: list[str], config: str, extra: list[str] | None = None,
 ) -> list[str]:
     cmd = list(tool) + (list(extra) if extra else []) + ["--no-globs"]
-    if config == "skill-default":
-        cmd.extend(["--config", str(default_config_path())])
+    # No --config: project files are auto-discovered; markdownlint-default
+    # uses markdownlint's built-in defaults.
+    _ = config
     cmd.extend(":" + Path(rel).as_posix() for rel in rel_files)
     return cmd
 
