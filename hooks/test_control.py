@@ -353,13 +353,16 @@ def test_hash(suite: Suite):
         volatile = {
             "privacyCache": {"y": 2},
             "model": "other",
+            "selectedModel": "other-model",
+            "modelSelectionHistory": ["a", "b"],
+            "serverConfigCache": {"updatedAt": 99},
             "permissions": {"allow": []},
         }
         cfg_path.write_text(json.dumps(volatile, indent=2), encoding="utf-8")
         after_volatile = hash_plane(home, proj)
         suite.check(
             "6",
-            "cli-config model and privacyCache are not a control change",
+            "cli-config model, selection history and caches are not a control change",
             _control.diff_hashes(hashes, after_volatile) == []
             and after_volatile[cli] == hashes[cli],
             f"diff={_control.diff_hashes(hashes, after_volatile)!r}",
@@ -367,13 +370,13 @@ def test_hash(suite: Suite):
         changed_perms = {
             "model": "a",
             "privacyCache": {"x": 1},
-            "permissions": {"allow": ["Shell(ls)"]},
+            "permissions": {"allow": ["Shell(rm)"]},
         }
         cfg_path.write_text(json.dumps(changed_perms), encoding="utf-8")
         after_perms = hash_plane(home, proj)
         suite.check(
             "7",
-            "cli-config permissions change is detected",
+            "cli-config permissions allow Shell(rm) is detected",
             _control.diff_hashes(after_volatile, after_perms) == [cli],
             f"diff={_control.diff_hashes(after_volatile, after_perms)!r}",
         )
@@ -394,9 +397,11 @@ def test_hash(suite: Suite):
         raised = False
         try:
             hash_plane(home, proj)
-        except Exception:
+        except ValueError:
             raised = True
-        suite.check("9", "invalid cli-config JSON raises", raised, "no exception")
+        except Exception:
+            raised = False
+        suite.check("9", "invalid cli-config JSON raises ValueError", raised, "no ValueError")
         for bad in ("[]", "null", '"str"'):
             cfg_path.write_text(bad, encoding="utf-8")
             try:
@@ -440,8 +445,67 @@ def test_hash(suite: Suite):
             "diff_hashes unions keys and sorts them",
             _control.diff_hashes({"b": "1", "a": "1"}, {"b": "1", "c": "2"}) == ["a", "c"]
             and _control.diff_hashes({"a": "absent"}, {"a": "abc"}) == ["a"]
-            and _control.CLI_CONFIG_VOLATILE == {"model", "privacyCache"},
-            f"volatile={_control.CLI_CONFIG_VOLATILE!r}",
+            and _control.CLI_CONFIG_CONTROL_KEYS
+            == {
+                "permissions",
+                "approvalMode",
+                "sandbox",
+                "attribution",
+                "autoAcceptWebSearch",
+            },
+            f"keys={_control.CLI_CONFIG_CONTROL_KEYS!r}",
+        )
+        rich = {
+            "model": "a",
+            "privacyCache": {"x": 1},
+            "selectedModel": "composer",
+            "modelSelectionHistory": ["a"],
+            "serverConfigCache": {"updatedAt": 1},
+            "permissions": {"allow": []},
+            "approvalMode": "allowlist",
+            "sandbox": {"mode": "enabled"},
+            "attribution": {"attributeCommitsToAgent": False},
+            "autoAcceptWebSearch": True,
+        }
+        cfg_path.write_text(json.dumps(rich) + "\n", encoding="utf-8")
+        baseline = hash_plane(home, proj)
+
+        def write_rich(**updates):
+            payload = dict(rich)
+            payload.update(updates)
+            cfg_path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            return hash_plane(home, proj)
+
+        after_mode = write_rich(approvalMode="unrestricted")
+        suite.check(
+            "13a",
+            "cli-config approvalMode change is detected",
+            _control.diff_hashes(baseline, after_mode) == [cli],
+            f"diff={_control.diff_hashes(baseline, after_mode)!r}",
+        )
+        after_sandbox = write_rich(sandbox={"mode": "disabled"})
+        suite.check(
+            "13b",
+            "cli-config sandbox.mode change is detected",
+            _control.diff_hashes(baseline, after_sandbox) == [cli],
+            f"diff={_control.diff_hashes(baseline, after_sandbox)!r}",
+        )
+        after_attr = write_rich(attribution={"attributeCommitsToAgent": True})
+        suite.check(
+            "13c",
+            "cli-config attribution.attributeCommitsToAgent change is detected",
+            _control.diff_hashes(baseline, after_attr) == [cli],
+            f"diff={_control.diff_hashes(baseline, after_attr)!r}",
+        )
+        dropped = dict(rich)
+        del dropped["permissions"]
+        cfg_path.write_text(json.dumps(dropped) + "\n", encoding="utf-8")
+        after_drop = hash_plane(home, proj)
+        suite.check(
+            "13d",
+            "removing cli-config permissions is detected",
+            _control.diff_hashes(baseline, after_drop) == [cli],
+            f"diff={_control.diff_hashes(baseline, after_drop)!r}",
         )
     finally:
         _rm(root)

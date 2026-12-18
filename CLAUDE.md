@@ -43,6 +43,13 @@ in the vault (path from the tl-resolve-obsidian-doc `root` command), with its
 .result.json next to it. Never put specs in .claude/specs and never call
 cursor-agent -p directly.
 
+The control-plane check hashes only the security keys of
+`~/.cursor/cli-config.json` (`permissions`, `approvalMode`, `sandbox`,
+`attribution`, `autoAcceptWebSearch`; see `CLI_CONFIG_CONTROL_KEYS` in
+`~/.claude/hooks/_control.py`). Changes to its caches, model selection or
+display settings are not reported. So when cursor-run reports that file as
+changed, a security key changed: stop and ask like any other control change.
+
 ## Opus arbitration
 
 Opus subagents need arbitration: if a hook replies ARBITRATION_REQUIRED or ARBITRATION_CANDIDATE, launch the opus-judge agent in the foreground with the short prompt the hook gives (ARBITRATION-PACKET request_id=…), then follow its ARBITRATION_DECISION (CONTINUE/RETRY at most once/STOP without Opus; ESCALATE: issue exactly the granted call). Never retry an Opus call directly, never launch opus-judge without a packet, and never use background or nested Opus agents.

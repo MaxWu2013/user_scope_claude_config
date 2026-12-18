@@ -7,9 +7,12 @@ from pathlib import Path
 
 import _paths
 
-# Dropped before hashing ~/.cursor/cli-config.json. Model and the privacy
-# cache change on their own; they are not routing-control edits.
-CLI_CONFIG_VOLATILE = frozenset({"model", "privacyCache"})
+# Only these top-level keys of ~/.cursor/cli-config.json are control-plane
+# state: they limit what cursor-agent may run and how it attributes work.
+# Everything else (caches, model selection, display) changes on its own.
+CLI_CONFIG_CONTROL_KEYS = frozenset(
+    {"permissions", "approvalMode", "sandbox", "attribution", "autoAcceptWebSearch"}
+)
 
 _PRUNE_DIR_NAMES = frozenset({".git", "__pycache__"})
 
@@ -145,9 +148,8 @@ def _digest_cli_config(path: Path) -> str:
         raise ValueError(f"invalid cli-config JSON: {exc}") from exc
     if not isinstance(obj, dict):
         raise ValueError("cli-config JSON is not an object")
-    for key in CLI_CONFIG_VOLATILE:
-        obj.pop(key, None)
-    canonical = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    control = {key: obj[key] for key in CLI_CONFIG_CONTROL_KEYS if key in obj}
+    canonical = json.dumps(control, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
