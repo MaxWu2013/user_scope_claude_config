@@ -98,9 +98,10 @@ model a role resolved to.
 - **"requires a newer version of Codex" / "app-server X or newer is required"**:
   the Codex binary bundled with the plugin is too old for the model. Run
   `npm i -g @openai/codex@latest`, then set
-  `plugins.entries.codex.config.appServer.command` to
-  `/home/feilongwsl/.npm-global/bin/codex` and restart. 9.4 lint warns about
-  this override, so remove it once the bundled binary catches up.
+  `plugins.entries.codex.config.appServer.command` to the absolute path that
+  `realpath ~/.npm-global/bin/codex` prints, and restart. `openclaw config
+  validate` warns about this override, so remove it once the bundled binary
+  catches up.
 - **Asks for an API key**: the registered model has `api: openai-responses`.
   It has to be `openai-chatgpt-responses`, which uses ChatGPT OAuth.
   `openai-codex-responses` is builtin-only and fails config validation.

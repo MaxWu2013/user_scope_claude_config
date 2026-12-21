@@ -63,10 +63,10 @@ Read the block before narrating it. The fields that usually carry the answer:
 
 ```bash
 # one snapshot into the log
-scripts/role_snapshot.py --role techX --record
+~/.claude/skills/oc-wf-monitor-tech-role/scripts/role_snapshot.py --role techX --record
 
 # and keep a copy of the conversation itself, which retention will delete
-scripts/role_snapshot.py --role techX --record --capture-transcript 200
+~/.claude/skills/oc-wf-monitor-tech-role/scripts/role_snapshot.py --role techX --record --capture-transcript 200
 ```
 
 Logs land in `~/.openclaw/logs/role-monitor/<Role>/activity-<YYYY-MM>.ndjson`
@@ -107,7 +107,7 @@ A plain crontab line works too and avoids spending a model turn:
 ## 3. Analyse: metrics, findings, suggestions
 
 ```bash
-scripts/analyse_role_log.py --role techX --since 7d
+~/.claude/skills/oc-wf-monitor-tech-role/scripts/analyse_role_log.py --role techX --since 7d
 ```
 
 Writes a markdown report to

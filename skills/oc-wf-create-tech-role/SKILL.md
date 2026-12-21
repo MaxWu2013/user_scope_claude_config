@@ -72,6 +72,12 @@ the role will switch branches there.
 
 ```bash
 ~/.claude/skills/oc-wf-create-tech-role/scripts/duplicate_role.py --source techX --new <Role> --dry-run
+```
+
+Show the user the dry-run output and get a yes before the real run, which
+creates `~/.openclaw/workspaces/<Role>/`:
+
+```bash
 ~/.claude/skills/oc-wf-create-tech-role/scripts/duplicate_role.py --source techX --new <Role>
 ```
 
@@ -86,6 +92,8 @@ when the role was created and from what.
 
 Create `~/.openclaw/workspaces/<Role>/observer.conf` (mode 600), strictly
 `KEY="value"` lines — it is both sourced as shell and parsed line-wise.
+If the session's cursor-agent gate blocks writing it, route the write through
+`~/.claude/hooks/bin/cursor-run` rather than working around the gate.
 
 ```
 OBSERVER_PEER_PREFIX="<session/peer name>"
@@ -154,8 +162,9 @@ grep -nE '192\.168|pazzy-instance|feilong@|/home/feilong\b|`pazzy`|ssh-remote|--
 - If the remote is the user's own daily machine, say so in that note: never
   touch other tmux sessions, check `git status` before switching branches.
 
-Use exact-match replacements and assert each one matched once; these files are
-70 KB+ and a loose `sed` will rewrite postmortem narratives.
+Use the Edit tool's exact-match replacements (it refuses a match that is not
+unique), never `sed`; these files are 70 KB+ and a loose `sed` will rewrite
+postmortem narratives.
 
 ## 6. Register the agent
 
@@ -165,8 +174,10 @@ openclaw agents add <Role> --workspace ~/.openclaw/workspaces/<Role> \
   --agent-dir ~/.openclaw/agents/<Role>/agent --non-interactive --json
 ```
 
-The agent id is the lowercased name. Then edit `openclaw.json` with a JSON
-parser (never by hand or `sed`) so the new entry matches the source role's:
+The agent id is the lowercased name. Then change `openclaw.json` with
+`openclaw config patch --stdin` (pipe a JSON5 patch in; validated; `--dry-run`
+first, `--replace-path` for arrays, as oc-wf-replace-model does), never by
+hand or `sed`, so the new entry matches the source role's:
 
 - `agents.entries.<id>`: copy `heartbeat` and `models` from the source; remove
   the `model` key the CLI added (roles follow the fleet default); set
