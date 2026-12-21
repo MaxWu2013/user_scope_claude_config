@@ -126,3 +126,18 @@ One absolute path or glob pattern per line, `~` allowed.
 - */.claude/skills/testing-best-practices
 - */.claude/skills/typescript-react-patterns
 - */.claude/skills/web-design-guidelines
+
+<!-- 2026-12-21: bulk import (custom-lint-rules-claude 4e06f47), confirmed external -->
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/app-builder
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/architecture
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/behavioral-modes
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/brainstorming
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/clean-code
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/documentation-templates
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/parallel-agents
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/performance-profiling
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/plan-writing
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/skill-creator
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/tdd-workflow
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/testing-patterns
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/vulnerability-scanner

@@ -157,6 +157,27 @@ commits is now diverged; it is handled in step 5 like any other diverged repo
 (rebase keeps the history linear and is usually the right choice for a
 one-commit rename, but ask).
 
+### Keep `settings.local.json` in `~/workplace/AI_Agent/` repos
+
+In a repo whose path starts with `$HOME/workplace/AI_Agent/`, never let
+`settings.local.json` be deleted: not by a pull, a branch switch, a stash,
+`git clean`, or `git rm` without `--cached`. Upstream may stop tracking the
+file, and then a pull or checkout removes it from disk. Before this repo's
+first stash, pull or checkout (in this step or step 6), back it up:
+
+```bash
+bak="${TMPDIR:-/tmp}/$(printf '%s' "$d" | tr / _)-settings.local.json"
+[ -f "$d/settings.local.json" ] && cp -p "$d/settings.local.json" "$bak" \
+  && h=$(git -C "$d" hash-object settings.local.json)
+```
+
+After the last step (including any stash pop), the file must be on disk
+again: if it is missing, `cp -p "$bak" "$d/settings.local.json"`. Then
+check that `git -C "$d" hash-object settings.local.json` equals `$h`. If
+upstream no longer tracks the file, run `git -C "$d" rm --cached
+settings.local.json` so it stays as an ignored local file. Mention it in
+the final report.
+
 ## 5. Report, then ask about blocked repos
 
 Show which repos updated, which were already up to date, and which failed.
