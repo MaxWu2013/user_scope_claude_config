@@ -1,5 +1,5 @@
 ---
-name: replace-openclaw-model
+name: oc-wf-replace-model
 description: Switch every OpenClaw role (agent) to one model, e.g. "gpt-6-luna" — registers the model, allowlists it, repins the fleet default and every role that pins its own model, restarts the gateway and verifies with real agent turns. Use when the user asks to replace, switch, change, upgrade, repin or move OpenClaw's roles/agents/fleet to a model, or names a new GPT model for OpenClaw.
 ---
 
@@ -26,7 +26,7 @@ caches, and the config doesn't read them.
 ## 1. Dry run
 
 ```bash
-~/.claude/skills/replace-openclaw-model/scripts/replace_model.py <model>
+~/.claude/skills/oc-wf-replace-model/scripts/replace_model.py <model>
 ```
 
 The script prints each change it would make, lists the roles that inherit the
@@ -60,7 +60,7 @@ failed here with "not supported when using Codex with a ChatGPT account".
 ## 2. Apply
 
 ```bash
-~/.claude/skills/replace-openclaw-model/scripts/replace_model.py <model> --apply
+~/.claude/skills/oc-wf-replace-model/scripts/replace_model.py <model> --apply
 ```
 
 This backs the config up to `openclaw.json.bak-replace-model-<stamp>`, writes

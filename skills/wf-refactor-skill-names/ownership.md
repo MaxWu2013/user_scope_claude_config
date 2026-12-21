@@ -52,6 +52,9 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/wf-draft-development-plan
 - ~/.claude/skills/wf-track-plan-implementation
 - ~/.claude/skills/wf-format-markdown
+- ~/.claude/skills/oc-wf-monitor-tech-role
+- ~/.claude/skills/oc-wf-create-tech-role
+- ~/.claude/skills/oc-wf-replace-model
 
 ## External
 

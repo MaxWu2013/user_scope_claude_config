@@ -1,5 +1,5 @@
 ---
-name: new-openclaw-tech-role
+name: oc-wf-create-tech-role
 description: Create a new OpenClaw "tech" role (a tech-lead agent that drives a remote Claude Code over SSH + tmux + an a2a room) by duplicating an existing one such as techX. Use when the user asks to add, duplicate, clone or set up a new tech role / techX-style role in OpenClaw, or to point such a role at a new remote machine or checkout.
 ---
 
@@ -45,7 +45,7 @@ Rules for the remote session / peer name:
 ## 2. Preflight the remote
 
 ```bash
-~/.claude/skills/new-openclaw-tech-role/scripts/remote_preflight.sh <ssh-host> '<remote-project-path>'
+~/.claude/skills/oc-wf-create-tech-role/scripts/remote_preflight.sh <ssh-host> '<remote-project-path>'
 ```
 
 Read-only. Act on what it reports:
@@ -71,8 +71,8 @@ the role will switch branches there.
 ## 3. Duplicate the workspace
 
 ```bash
-~/.claude/skills/new-openclaw-tech-role/scripts/duplicate_role.py --source techX --new <Role> --dry-run
-~/.claude/skills/new-openclaw-tech-role/scripts/duplicate_role.py --source techX --new <Role>
+~/.claude/skills/oc-wf-create-tech-role/scripts/duplicate_role.py --source techX --new <Role> --dry-run
+~/.claude/skills/oc-wf-create-tech-role/scripts/duplicate_role.py --source techX --new <Role>
 ```
 
 It copies only the runbooks (`AGENTS.md`, `IDENTITY.md`, `SOUL.md`, `USER.md`,

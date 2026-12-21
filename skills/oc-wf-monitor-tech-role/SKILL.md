@@ -1,5 +1,5 @@
 ---
-name: monitor-openclaw-tech-role
+name: oc-wf-monitor-tech-role
 description: Observe what an OpenClaw tech role (techX, techXX, techH5, techPM, techMacTech or any techXxx agent that drives a remote Claude Code over SSH + tmux + an a2a room) is actually doing, keep a durable activity log of it, and analyse that log into concrete improvement suggestions for the role. Use this whenever the user asks what a role is doing or whether it is stuck, to check in on / watch / babysit a role, to review or audit a role's recent behaviour, to find out why a job stalled or went wrong, to start recording a role's activity, or to suggest improvements to a role's runbooks — including vaguer asks like "is techX ok?", "what happened on that job?", "keep an eye on techMacTech", or "how can this role do better next time?".
 ---
 
@@ -41,7 +41,7 @@ looks for.
 ## 1. Snapshot: what is the role doing right now
 
 ```bash
-~/.claude/skills/monitor-openclaw-tech-role/scripts/role_snapshot.py --role techX
+~/.claude/skills/oc-wf-monitor-tech-role/scripts/role_snapshot.py --role techX
 ```
 
 Prints one status block: where the role points, whether it is idle or working
@@ -95,13 +95,13 @@ an SSH check:
 ```bash
 openclaw cron add --name monitor-techx --agent techX --every 30m \
   --description "Record a techX monitoring snapshot" \
-  --message "Run: ~/.claude/skills/monitor-openclaw-tech-role/scripts/role_snapshot.py --role techX --record --capture-transcript 200. Reply NO_REPLY."
+  --message "Run: ~/.claude/skills/oc-wf-monitor-tech-role/scripts/role_snapshot.py --role techX --record --capture-transcript 200. Reply NO_REPLY."
 ```
 
 A plain crontab line works too and avoids spending a model turn:
 
 ```bash
-*/30 * * * * ~/.claude/skills/monitor-openclaw-tech-role/scripts/role_snapshot.py --role techX --record >> ~/.openclaw/logs/role-monitor/cron.log 2>&1
+*/30 * * * * ~/.claude/skills/oc-wf-monitor-tech-role/scripts/role_snapshot.py --role techX --record >> ~/.openclaw/logs/role-monitor/cron.log 2>&1
 ```
 
 ## 3. Analyse: metrics, findings, suggestions

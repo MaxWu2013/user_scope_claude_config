@@ -9,3 +9,4 @@ One code per project; never reuse a code, and never use a type code
 | `pt` | Party   |
 | `pz` | Pazzy   |
 | `tk` | InfoTank |
+| `oc` | OpenClaw |
