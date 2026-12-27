@@ -55,10 +55,6 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/oc-wf-monitor-tech-role
 - ~/.claude/skills/oc-wf-create-tech-role
 - ~/.claude/skills/oc-wf-replace-model
-- ~/workplace/OlaChat/pazzy-instance-1/pazzy-app/.claude/skills/pz-wf-run-app
-- ~/workplace/OlaChat/pazzy-instance-1/pazzy-app/.claude/skills/pz-wf-setup-dev-env-mac
-- ~/workplace/OlaChat/pazzy-instance-2/pazzy-app/.claude/skills/pz-wf-run-app
-- ~/workplace/OlaChat/pazzy-instance-2/pazzy-app/.claude/skills/pz-wf-setup-dev-env-mac
 
 ## External
 
@@ -66,6 +62,10 @@ Skills confirmed as made by someone else. Never rename these.
 One absolute path or glob pattern per line, `~` allowed.
 
 - ~/.claude/skills/ralph2ralph
+
+<!-- 2026-12-27: confirmed made by others (claude_project_config) -->
+- */.claude/skills/pazzy-run
+- */.claude/skills/pazzy-setup
 
 <!-- 2026-10-23: copied in bulk (claude_project_config 54924fa "add flutter skills", pt-zh-web-page_claude 5b2e9b0) -->
 - */.claude/skills/assets-update
