@@ -142,7 +142,7 @@ def plan_row(row, me, mine, ext, codes):
                               + (" (ask the user and record the answer in ownership.md)" if who.startswith("unknown") else ""))
         return out
 
-    out["move"] = "git mv" if audit.git(sdir, "rev-parse", "--show-toplevel") else "mv"
+    out["move"] = "git mv" if audit.git(sdir, "ls-files", "--", old) else "mv"
     skip = {str(Path(p).expanduser().resolve()) for p in row.get("skip_files") or []}
     pat = word_re(old)
     roots = audit.search_roots([sdir])
@@ -211,7 +211,7 @@ def set_name(skill_md, new):
     skill_md.write_text(m.group(1) + fm + m.group(3) + text[m.end():], encoding="utf-8")
 
 
-def apply_row(p):
+def apply_row(p, applied_renames=None):
     src, dst = Path(p["src"]), Path(p["dst"])
     old, new = p["old"], p["new"]
     rsrc = src.resolve()
@@ -224,14 +224,20 @@ def apply_row(p):
         os.rename(src, dst)
     update_ownership(src, dst)
     pat = word_re(old)
+    earlier = applied_renames or []
     for e in p["references"]["edit"]:
         f = Path(e["file"])
+        for old_dir, new_dir in earlier:
+            if old_dir in f.parents:
+                f = new_dir / f.relative_to(old_dir)
         if rsrc in f.parents:
             f = rdst / f.relative_to(rsrc)
         text = f.read_text(encoding="utf-8")
         f.write_text(pat.sub(new, text), encoding="utf-8")
     set_name(dst / "SKILL.md", new)
     p["applied"] = True
+    if applied_renames is not None:
+        applied_renames.append((rsrc, rdst))
 
 
 def main(argv):
@@ -261,8 +267,9 @@ def main(argv):
             p["refused"].append("another row renames to the same target")
     refused = any(p["refused"] for p in plans)
     if a.apply and not refused:
+        applied = []
         for p in plans:
-            apply_row(p)
+            apply_row(p, applied)
     text = json.dumps(plans, ensure_ascii=False, indent=1)
     if a.out:
         a.out.write_text(text, encoding="utf-8")

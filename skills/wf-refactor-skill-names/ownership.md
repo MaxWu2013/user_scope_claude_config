@@ -55,6 +55,10 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/oc-wf-monitor-tech-role
 - ~/.claude/skills/oc-wf-create-tech-role
 - ~/.claude/skills/oc-wf-replace-model
+- ~/workplace/OlaChat/pazzy-instance-1/pazzy-app/.claude/skills/pz-wf-run-app
+- ~/workplace/OlaChat/pazzy-instance-1/pazzy-app/.claude/skills/pz-wf-setup-dev-env-mac
+- ~/workplace/OlaChat/pazzy-instance-2/pazzy-app/.claude/skills/pz-wf-run-app
+- ~/workplace/OlaChat/pazzy-instance-2/pazzy-app/.claude/skills/pz-wf-setup-dev-env-mac
 
 ## External
 

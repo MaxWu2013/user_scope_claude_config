@@ -76,3 +76,5 @@ remote-settings.json*
 *.sock
 # *.lock is deliberately not ignored, so yarn.lock / pubspec.lock in skills stay tracked.
 /.update.lock
+/daemon.lock
+/daemon.status.json
