@@ -66,6 +66,7 @@ One absolute path or glob pattern per line, `~` allowed.
 <!-- 2026-12-27: confirmed made by others (claude_project_config) -->
 - */.claude/skills/pazzy-run
 - */.claude/skills/pazzy-setup
+- */.claude/skills/pazzy-sync
 
 <!-- 2026-10-23: copied in bulk (claude_project_config 54924fa "add flutter skills", pt-zh-web-page_claude 5b2e9b0) -->
 - */.claude/skills/assets-update
