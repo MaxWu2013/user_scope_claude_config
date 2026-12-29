@@ -52,6 +52,7 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/wf-draft-development-plan
 - ~/.claude/skills/wf-track-plan-implementation
 - ~/.claude/skills/wf-format-markdown
+- ~/.claude/skills/wf-add-espanso-shortcut
 - ~/.claude/skills/oc-wf-monitor-tech-role
 - ~/.claude/skills/oc-wf-create-tech-role
 - ~/.claude/skills/oc-wf-replace-model
@@ -59,6 +60,8 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/workplace/OlaChat/InfoTank/.claude/skills/wf-update-daily-report-to-flow-mac
 - ~/workplace/OlaChat/InfoTank/.claude/tools/mac-flow-daily-report/skills/tl-run-flow-daily-report-mac
 - ~/.claude/skills/tl-view-chat-room
+- ~/workplace/OlaChat/pt_front_end_library/custom_lint_rules/.claude/skills/*
+- ~/workplace/OlaChat/PRD/pt-prd/.claude/skills/wf-create-engineering-ticket
 
 ## External
 
@@ -66,6 +69,7 @@ Skills confirmed as made by someone else. Never rename these.
 One absolute path or glob pattern per line, `~` allowed.
 
 - ~/.claude/skills/ralph2ralph
+- ~/.claude/skills/todoist-cli
 
 <!-- 2026-12-27: confirmed made by others (claude_project_config) -->
 - */.claude/skills/pazzy-run
