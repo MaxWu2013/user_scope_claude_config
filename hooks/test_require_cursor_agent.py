@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -179,6 +180,11 @@ def make_cases(
     skill_home: Path,
     skill_project: Path,
     skill_log_dir: Path,
+    outside_md: str,
+    control_path: str,
+    tmp_md: str,
+    private_tmp_md: Optional[str],
+    symlink_path: str,
 ) -> List[Case]:
     def case_19_check(result: HookResult) -> List[str]:
         failures = expected_exit_only(2)(result)
@@ -594,6 +600,13 @@ def make_cases(
         *skill_config_cases(skill_home, skill_project, skill_log_dir),
         *data_class_cases(),
         *runtime_log_cases(),
+        *ask_auto_tmp_cases(
+            outside_md=outside_md,
+            control_path=control_path,
+            tmp_md=tmp_md,
+            private_tmp_md=private_tmp_md,
+            symlink_path=symlink_path,
+        ),
     ]
 
 
@@ -767,6 +780,111 @@ def data_class_cases() -> List[Case]:
     ]
 
 
+def no_ask_check(result: HookResult) -> List[str]:
+    failures = expected_exit_only(0)(result)
+    if "ask" in result.stdout:
+        failures.append(f"stdout contains ask: {result.stdout!r}")
+    return failures
+
+
+def ask_decision_check(result: HookResult) -> List[str]:
+    failures = expected_exit_only(0)(result)
+    if '"permissionDecision": "ask"' not in result.stdout:
+        failures.append(f"stdout missing ask decision: {result.stdout!r}")
+    return failures
+
+
+def ask_auto_tmp_cases(
+    *,
+    outside_md: str,
+    control_path: str,
+    tmp_md: str,
+    private_tmp_md: Optional[str],
+    symlink_path: str,
+) -> List[Case]:
+    def private_tmp_check(result: HookResult) -> List[str]:
+        if private_tmp_md is None:
+            return []
+        return no_ask_check(result)
+
+    return [
+        Case(
+            83,
+            "auto mode Write outside-workspace md is silent",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": outside_md},
+                "permission_mode": "auto",
+            },
+            0,
+            no_ask_check,
+        ),
+        Case(
+            84,
+            "auto mode Write control path still asks",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": control_path},
+                "permission_mode": "auto",
+            },
+            0,
+            ask_decision_check,
+        ),
+        Case(
+            85,
+            "default mode Write /tmp unique md is silent",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": tmp_md},
+            },
+            0,
+            no_ask_check,
+        ),
+        Case(
+            86,
+            "default mode Write /private/tmp unique md is silent",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": private_tmp_md or "/private/tmp/missing-skip.md"},
+                "permission_mode": "default",
+            },
+            0,
+            private_tmp_check,
+        ),
+        Case(
+            87,
+            "default mode Write tmp symlink to control still asks",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": symlink_path},
+            },
+            0,
+            ask_decision_check,
+        ),
+        Case(
+            88,
+            "default mode Write outside path not under tmp still asks",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": outside_md},
+            },
+            0,
+            ask_decision_check,
+        ),
+        Case(
+            89,
+            "auto mode Write code target is still denied",
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": "lib/main.dart"},
+                "permission_mode": "auto",
+            },
+            2,
+            expected_exit_only(2),
+        ),
+    ]
+
+
 def runtime_log_cases() -> List[Case]:
     home = os.path.expanduser("~")
     task_output = "/private/tmp/claude-501/p/s/tasks/a.output"
@@ -887,6 +1005,7 @@ def main() -> int:
     case_count = 0
     fixture_dir: Optional[Path] = None
     fixture_removed = False
+    extra_dirs: List[str] = []
 
     try:
         with tempfile.TemporaryDirectory(prefix="require-cursor-agent-smoketest-") as temporary_directory:
@@ -919,6 +1038,36 @@ def main() -> int:
                 encoding="utf-8",
             )
 
+            outside_parent = "/var/tmp" if os.path.isdir("/var/tmp") else None
+            if outside_parent is None:
+                raise RuntimeError("need /var/tmp for an outside-not-tmp path")
+            outside_dir = tempfile.mkdtemp(
+                prefix="require-cursor-agent-out-", dir=outside_parent
+            )
+            extra_dirs.append(outside_dir)
+            outside_md = os.path.join(outside_dir, "x.md")
+            Path(outside_md).write_text("outside\n", encoding="utf-8")
+
+            tmp_dir = tempfile.mkdtemp(prefix="require-cursor-agent-tmp-", dir="/tmp")
+            extra_dirs.append(tmp_dir)
+            tmp_md = os.path.join(tmp_dir, "x.md")
+
+            private_tmp_md: Optional[str]
+            if os.path.isdir("/private/tmp"):
+                private_tmp_dir = tempfile.mkdtemp(
+                    prefix="require-cursor-agent-ptmp-", dir="/private/tmp"
+                )
+                extra_dirs.append(private_tmp_dir)
+                private_tmp_md = os.path.join(private_tmp_dir, "x.md")
+            else:
+                private_tmp_md = None
+
+            control_path = os.path.join(os.path.expanduser("~"), ".claude", "settings.json")
+            symlink_dir = tempfile.mkdtemp(prefix="require-cursor-agent-link-")
+            extra_dirs.append(symlink_dir)
+            symlink_path = os.path.join(symlink_dir, "linked.md")
+            os.symlink(control_path, symlink_path)
+
             cases = make_cases(
                 yolo_dir=yolo_dir,
                 read_only_dir=read_only_dir,
@@ -930,12 +1079,19 @@ def main() -> int:
                 skill_home=skill_home,
                 skill_project=skill_project,
                 skill_log_dir=skill_log_dir,
+                outside_md=outside_md,
+                control_path=control_path,
+                tmp_md=tmp_md,
+                private_tmp_md=private_tmp_md,
+                symlink_path=symlink_path,
             )
             case_count = len(cases)
             for case in cases:
                 if run_case(case, hook):
                     case_failures += 1
     finally:
+        for extra in extra_dirs:
+            shutil.rmtree(extra, ignore_errors=True)
         if fixture_dir is not None:
             fixture_removed = not fixture_dir.exists()
         remaining_markers = remove_marker_files(marker_paths)
@@ -943,7 +1099,7 @@ def main() -> int:
     cleanup_ok = fixture_removed and not remaining_markers
     print(f"Tally: {case_count - case_failures} passed, {case_failures} failed")
     print(f"Cleanup: {'PASS' if cleanup_ok else 'FAIL'}")
-    return 0 if case_count == 82 and case_failures == 0 and cleanup_ok else 1
+    return 0 if case_count == 89 and case_failures == 0 and cleanup_ok else 1
 
 
 if __name__ == "__main__":

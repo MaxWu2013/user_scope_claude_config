@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import traceback
 
 sys.dont_write_bytecode = True
@@ -250,6 +251,43 @@ def ask(cls, path):
     return 0
 
 
+def _auto_mode(d):
+    return isinstance(d, dict) and d.get("permission_mode") == "auto"
+
+
+def _under_tmp(path):
+    try:
+        if not path or not isinstance(path, str) or not os.path.isabs(path):
+            return False
+        resolved = os.path.realpath(path)
+        if not os.path.exists(path):
+            current = os.path.abspath(path)
+            missing = []
+            while current != os.path.dirname(current) and not os.path.exists(current):
+                current, name = os.path.split(current)
+                if not name:
+                    break
+                missing.append(name)
+            if os.path.exists(current):
+                resolved = os.path.join(os.path.realpath(current), *reversed(missing))
+        roots = []
+        for raw in ("/tmp", os.environ.get("TMPDIR"), tempfile.gettempdir()):
+            if not raw:
+                continue
+            root = os.path.realpath(raw)
+            if root and root != os.sep:
+                roots.append(root)
+        try:
+            from _paths import under as _under
+        except ImportError:
+            def _under(p, root):
+                root = os.path.normpath(root)
+                return p == root or p.startswith(root + os.sep)
+        return any(_under(resolved, root) for root in roots)
+    except Exception:
+        return False
+
+
 def _exact_router_plan(cmd):
     """The same plain hooks-path form route-tools allows for the main session.
 
@@ -321,6 +359,11 @@ def decide(hook_input):
         if cls == "code":
             return deny()
         if cls in ASK_CLASSES:
+            # Auto mode or a temp-dir target: no hook dialog. Return with no
+            # decision so Claude Code's own permission flow applies. The
+            # routing control plane always asks.
+            if cls != "control" and (_auto_mode(d) or _under_tmp(path)):
+                return 0
             return ask(cls, path)
         if cls == "skill_config":
             raw_session = d.get("session_id")
