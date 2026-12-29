@@ -55,6 +55,9 @@ One absolute path or glob pattern per line, `~` allowed
 - ~/.claude/skills/oc-wf-monitor-tech-role
 - ~/.claude/skills/oc-wf-create-tech-role
 - ~/.claude/skills/oc-wf-replace-model
+- ~/workplace/project/CalendarInfo/.claude/skills/wf-sync-pending-events
+- ~/workplace/OlaChat/InfoTank/.claude/skills/wf-update-daily-report-to-flow-mac
+- ~/workplace/OlaChat/InfoTank/.claude/tools/mac-flow-daily-report/skills/tl-run-flow-daily-report-mac
 
 ## External
 
